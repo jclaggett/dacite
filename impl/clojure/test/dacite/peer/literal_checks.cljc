@@ -28,8 +28,8 @@
 
 (defn- net
   "A responder over `src` and a client with an empty store, one connection.
-   `opts`: `:max-message-size` (the channel) and `:literals?` for the
-   responder. `:frames` holds what the responder
+   `opts`: `:max-message-size` (the channel), and `:literals?` and
+   `:max-literal-bytes` for the responder. `:frames` holds what the responder
    wrote, `:msgs` what the client sent."
   [src opts]
   (let [clock (atom 0)
@@ -41,6 +41,7 @@
         dst (store/mem-store)
         r (responder/responder
            (merge {:store src :now (fn [] @clock) :literals? (get opts :literals? true)}
+                  (select-keys opts [:max-literal-bytes])
                   ropts
                   {:send! (fn [p bs] (swap! frames conj bs) ((:send! ropts) p bs))}))
         c (client/client
@@ -240,6 +241,74 @@
     (is (= (gc/mark-reachable src root) (set (filter (gc/mark-reachable src root) record)))
         "the record holds every reachable hash")))
 
+(defn- item-sizes [e] (mapv bin/byte-len (:items e)))
+
+(defn a-value-over-the-cap-is-node-items-with-small-literals
+  "A 30-entry map is one 1,492-byte literal. With the cap at 1,024 it is not:
+   the root is a node item, and the parts of it that fit the cap are literals, none
+   over the cap. The items still reveal all of the value."
+  [_]
+  (let [src (store/mem-store)
+        root (v/hash (cc/map-of src 30))
+        e (items/encode-value src root {:max-literal-bytes 1024})
+        lits (keep-indexed (fn [i enc] (when (= :literal enc) i)) (:encs e))]
+    (is (= :node (first (:encs e))) "the root is a node item")
+    (is (= (hex root) (hex (first (:hashes e)))) "(the first item is the root)")
+    (is (seq lits) "the small missing subtrees are literals")
+    (is (every? #(<= % 1024) (map (vec (item-sizes e)) lits)) "none over the cap")
+    (is (= (gc/mark-reachable src root) (reduce into #{} (:covers e))) "and the items cover the whole value")))
+
+(defn a-value-under-the-cap-is-a-literal
+  "A 12-entry map (a 610-byte literal) under the default cap (4,096) is one literal. The cap is a limit on
+   the whole literal item: at its size it is a literal, a byte under it is not;
+   a nil cap leaves only the frame payload."
+  [_]
+  (let [src (store/mem-store)
+        root (v/hash (cc/map-of src 12))
+        e (items/encode-value src root)
+        size (first (item-sizes e))]
+    (is (= 4096 items/default-max-literal-bytes) "the default is 4,096")
+    (is (= [:literal] (:encs e)) "one literal")
+    (is (<= size items/default-max-literal-bytes) "under the default cap")
+    (is (= [:literal] (:encs (items/encode-value src root {:max-literal-bytes size})))
+        "a cap of exactly its size still sends it")
+    (is (not= [:literal] (:encs (items/encode-value src root {:max-literal-bytes (dec size)})))
+        "a cap one byte under does not")
+    (is (= [:literal] (:encs (items/encode-value src root {:max-literal-bytes nil}))) "nil: the frame limit only")))
+
+(defn a-large-value-is-node-items-by-default
+  "An 85-entry map would be a 4,187-byte literal, over the default cap of 4,096: the
+   root is a node item and only its small subtrees are literals, so the value
+   streams, resumes and dedups page by page."
+  [_]
+  (let [src (store/mem-store)
+        root (v/hash (cc/map-of src 85))
+        e (items/encode-value src root)
+        lits (keep-indexed (fn [i enc] (when (= :literal enc) i)) (:encs e))]
+    (is (= :node (first (:encs e))) "the root is a node item")
+    (is (seq lits) "with literals for small subtrees")
+    (is (every? #(<= % items/default-max-literal-bytes) (map (vec (item-sizes e)) lits)) "none over the cap")
+    (is (= (gc/mark-reachable src root) (reduce into #{} (:covers e))) "and the items cover the whole value")))
+
+(defn the-responder-cap-option-flips-the-behavior
+  "`:max-literal-bytes` on the responder is honored on the wire: a 12-entry map
+   (a 610-byte literal) is one literal by default and with a cap of 1,024, and
+   node items and small literals with a cap of 512. The client verifies and
+   stores the same value either way."
+  [_]
+  (let [src (store/mem-store)
+        root (v/hash (cc/map-of src 12))
+        run (fn [opts] (let [n (transfer! (net src opts) root)]
+                         {:n n :encs (mapv :enc (items-sent @(:frames n) 0))}))
+        dflt (run {})
+        small (run {:max-literal-bytes 512})]
+    (is (= [:literal] (:encs dflt)) "by default: one literal")
+    (is (= :node (first (:encs small))) "with a cap of 512: the root is a node item")
+    (is (some #{:literal} (:encs small)) "and small subtrees are literals")
+    (is (every? #(client/done? (:c (:n %)) root) [dflt small]) "both clients have the value")
+    (is (= (gc/mark-reachable (:dst (:n dflt)) root) (gc/mark-reachable (:dst (:n small)) root))
+        "the same entries")))
+
 (def checks
   {"cold-fetch-sends-a-literal" cold-fetch-sends-a-literal
    "a-literal-with-the-wrong-hash-is-rejected" a-literal-with-the-wrong-hash-is-rejected
@@ -248,4 +317,10 @@
    "acks-name-only-the-requested-roots" acks-name-only-the-requested-roots
    "a-literal-records-every-node-it-realizes" a-literal-records-every-node-it-realizes
    "the-root-is-sent-even-when-the-peer-holds-all-of-it"
-   the-root-is-sent-even-when-the-peer-holds-all-of-it})
+   the-root-is-sent-even-when-the-peer-holds-all-of-it
+   "a-value-over-the-cap-is-node-items-with-small-literals"
+   a-value-over-the-cap-is-node-items-with-small-literals
+   "a-value-under-the-cap-is-a-literal" a-value-under-the-cap-is-a-literal
+   "a-large-value-is-node-items-by-default" a-large-value-is-node-items-by-default
+   "the-responder-cap-option-flips-the-behavior"
+   the-responder-cap-option-flips-the-behavior})

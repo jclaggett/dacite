@@ -32,6 +32,18 @@
 (deftest the-root-is-sent-even-when-the-peer-holds-all-of-it
   (run-check "the-root-is-sent-even-when-the-peer-holds-all-of-it"))
 
+(deftest a-value-over-the-cap-is-node-items-with-small-literals
+  (run-check "a-value-over-the-cap-is-node-items-with-small-literals"))
+
+(deftest a-value-under-the-cap-is-a-literal
+  (run-check "a-value-under-the-cap-is-a-literal"))
+
+(deftest a-large-value-is-node-items-by-default
+  (run-check "a-large-value-is-node-items-by-default"))
+
+(deftest the-responder-cap-option-flips-the-behavior
+  (run-check "the-responder-cap-option-flips-the-behavior"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

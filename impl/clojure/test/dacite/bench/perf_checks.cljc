@@ -104,11 +104,7 @@
    one literal either way (the responder sends the shorter of the literal and
    the node items it still needs), so there the two are equal."
   [_]
-  (let [fixtures #?(:clj ["small-map" "large-blob"]
-                    ;; nbb interprets the hash: a 6 KB blob is sent and rebuilt as
-                    ;; a literal four times here, about 4 s. The blob case is the
-                    ;; JVM's; `literal-checks` has the node fallback on both.
-                    :cljs ["small-map"])
+  (let [fixtures ["small-map" "large-blob"]
         rows (perf/wire-rows :smoke fixtures)]
     (is (= fixtures (map :fixture rows)) "the fixtures asked for")
     (doseq [{:keys [fixture entries cold resync cold-changed] :as row} rows

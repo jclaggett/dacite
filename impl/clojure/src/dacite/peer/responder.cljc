@@ -57,11 +57,14 @@
 
    **Literals (peer-v1 3.2, C24).** Each item is chosen by
    `dacite.peer.items/encode-value`, from the root of the `get` down in reveal
-   order. A value is sent as one literal item when the literal is shorter on the
-   wire than the node items the peer would still need, and fits one frame
-   payload; the peer rebuilds it, re-fuses it and checks its hash (C28), so
-   compute is spent to save network and storage. Otherwise the value is a node
-   item and its children are chosen the same way. What the peer needs is what the
+   order. A value is sent as one literal item when the literal is at most the
+   cap (`:max-literal-bytes`, default 4096 wire bytes, one leaf page, and never
+   more than a frame payload) and shorter on the wire than the node items the
+   peer would still need; the peer rebuilds it, re-fuses it and checks its hash
+   (C28), so compute is spent to save network and storage. A value over the cap
+   is always a node item and its children are chosen the same way, so a large
+   blob, vector or map streams, resumes and dedups page by page and only its
+   small missing subtrees are literals. What the peer needs is what the
    session record does not hold: the responder learns what the peer has only from
    what it sent this session (the record, C19; an `ack` refreshes it), because a
    `get` carries no have-list. So a first `get` is literals wherever one fits, and
@@ -164,13 +167,18 @@
      :buffered  (fn [peer-id stream-id] bytes): what the stream's channel holds
      :hello     this side's hello (default `default-hello`)
      :literals? false sends node items only, never a literal (default true;
-                the pacing checks use it to get many small items)"
+                the pacing checks use it to get many small items)
+     :max-literal-bytes  the largest literal item in wire bytes, header
+                included (default `items/default-max-literal-bytes`, 4096; nil
+                means only the frame payload). A value over it is node items."
   [{:keys [store send! close! now buffered hello literals?]
     :or {send! (fn [_ _]) close! (fn [_]) buffered (fn [_ _] 0)
          now (fn [] #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))
-         hello default-hello literals? true}}]
+         hello default-hello literals? true}
+    :as opts}]
   {:store store :send! send! :close! close! :now now :buffered buffered :hello hello
    :literals? literals?
+   :max-literal-bytes (get opts :max-literal-bytes items/default-max-literal-bytes)
    :state (atom {:sessions {}})})
 
 (defn- own-rates [r] (get (:hello r) "rates"))
@@ -254,11 +262,12 @@
    each item: a literal for a value the peer holds none of (or little of), a
    node item otherwise; what the session already sent (`record`) is not sent
    again, except the root (C20)."
-  [st root sid max-frame record literals?]
+  [st root sid max-frame record literals? max-literal-bytes]
   (let [room (- max-frame frame/header-bytes)
         {:keys [items covers]} (items/encode-value st root {:max-frame-bytes max-frame
                                                             :held (:set record)
-                                                            :literals? literals?})
+                                                            :literals? literals?
+                                                            :max-literal-bytes max-literal-bytes})
         frames (frame/chunk-items sid items {:max-frame-bytes max-frame})
         ends (item-end-indexes (mapv bin/byte-len items) room)]
     {:frames frames
@@ -336,7 +345,8 @@
                             session (get-in @(:state r) [:sessions peer])
                             {:keys [max-frame record]} session]
                         (when (some? (store/await (store/s-get view h)))
-                          (plan-items view h stream max-frame record (:literals? r)))))
+                          (plan-items view h stream max-frame record (:literals? r)
+                                      (:max-literal-bytes r)))))
                     ;; the walk reads the whole value: fetch it a subtree at a time
                     {:expand types/child-hashes}))
                 ;; the store failed: this stream only, and the session lives
