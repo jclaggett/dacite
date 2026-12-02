@@ -139,7 +139,16 @@ and stays up until Fetch; that click is when the page joins the room.
 `npm run browser:e2e` runs the headless check. The hand steps are under
 M6.4 in `docs/plan/peering.md`.
 
-After Fetch, the Tree section shows the value as its stored entries
+After Fetch, the Browse section shows the value in the explorer layout:
+a tree named by map keys and by vector and set positions (a collection
+key gets a short label such as `{k …}` or `[2 items]`), a detail pane for
+the selected value (split into a key pane and a value pane when the key
+is a collection), and a nav bar of the path from the original root
+(`(key k)` marks a step into a key; a set member is one). Choosing a row
+in the detail pane, or a nav bar segment, makes it the explorer's root.
+"Show storage layout" switches to the storage tree below.
+
+In the storage layout, the Tree section shows the value as its stored entries
 (M6.5): ▸ opens a row's children one hash at a time, a scalar or a string
 reads as itself, and clicking a row's name shows that entry in the Raw
 section as EDN and as a hex dump of its bytes.

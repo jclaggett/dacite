@@ -31,10 +31,20 @@
    entry, starting at the fetched hash. ▸ opens a row's children one hash
    at a time; each is read with `client/request!`, a `get` to the same
    peer when the page does not hold it. Clicking a row's name shows that
-   entry in the raw/hex pane: its EDN and its stored bytes."
+   entry in the raw/hex pane: its EDN and its stored bytes.
+
+   The explorer layout (the default; `dacite.examples.value-explorer`)
+   shows the value itself: a tree named by keys and positions, a detail
+   pane for the selection (split into key and value when the key is a
+   collection), and a nav bar of the path from the original root. A
+   subvalue chosen in the detail pane, or a nav bar segment, becomes the
+   explorer's root. The storage tree above is the other layout, behind a
+   toggle. After a verified Fetch every reachable entry is copied into an
+   in-memory store so the explorer reads synchronously."
   (:require [clojure.string :as str]
             [dacite.examples.browser :as uri]
             [dacite.examples.page-token :as page]
+            [dacite.examples.value-explorer :as vx]
             [dacite.examples.value-view :as vv]
             [dacite.peer.client :as client]
             [dacite.peer.link :as link]
@@ -46,7 +56,9 @@
             [dacite.store :as store]
             [dacite.store.chain :as chain]
             [dacite.store.idb :as idb]
-            [dacite.value.types :as types]))
+            [dacite.value :as v]
+            [dacite.value.types :as types]
+            [goog.object :as gobj]))
 
 (def db-name
   "IndexedDB database for entries this page has verified."
@@ -77,6 +89,8 @@
          :phase :idle
          :token nil
          :entries (atom {})
+         :xroot nil
+         :xstate nil
          :selected nil
          :busy? false}))
 
@@ -118,8 +132,11 @@
 
 (declare clear-tree!)
 
+(declare clear-explorer!)
+
 (defn- clear-result! []
   (clear-tree!)
+  (clear-explorer!)
   (set-text! "entries" "—")
   (set-text! "verified" "—")
   (set-attr! "entries" "data-count" "")
@@ -600,6 +617,199 @@
                (tree-ok!)))
       (.catch tree-fail!)))
 
+;; -----------------------------------------------------------------------------
+;; Explorer layout
+
+(defn- copy-reachable!
+  "A Promise of a mem-store holding every entry reachable from `root` in
+   the page's store `st` (all verified by the Fetch), so the explorer can
+   read the value synchronously."
+  [st root]
+  (let [mem (store/mem-store)]
+    (letfn [(step [queue seen]
+              (if (pos? (count queue))
+                (let [h (nth queue 0)
+                      queue (subvec queue 1)
+                      hk (gc/hash-key h)]
+                  (if (or (nil? h) (contains? seen hk))
+                    (step queue seen)
+                    (chain/then
+                     (store/s-get st h)
+                     (fn [node]
+                       (when (nil? node)
+                         (throw (ex-info "a reachable entry is missing" {:reason :missing :hash hk})))
+                       (store/await (store/s-put mem h node))
+                       (step (into queue (remove nil?) (or (types/child-hashes node) []))
+                             (conj seen hk))))))
+                mem))]
+      (chain/native (step [root] #{})))))
+
+(declare reroot! select! xrow)
+
+(defn- xrow-children!
+  "Append the explorer rows under `x` (at `path`) to `kids`."
+  [kids path x]
+  (let [{:keys [rows more]} (vx/children x)]
+    (doseq [r rows]
+      (.appendChild kids (xrow (:label r) (conj path (:step r)) (:value r))))
+    (when (pos? more)
+      (.appendChild kids (el "li" {:class "more muted" :text (str "… " more " more")})))))
+
+(defn- xrow
+  "One explorer row: a toggle when the value is a collection, its short
+   label (selects it), and its summary."
+  [label path x]
+  (let [coll? (vx/collection? x)
+        toggle (el "button" {:type "button" :class "toggle" :aria-expanded "false"
+                             :text (if coll? "▸" "·")})
+        name-b (el "button" {:type "button" :class "name" :text label})
+        kids (let [u (el "ul" {:class "kids"})] (set! (.-hidden u) true) u)
+        row (el "li" {:class "xrow" :data-label label :data-path (vx/path-text path)
+                      :data-state "closed"}
+                toggle name-b (el "span" {:class "summary" :text (vx/summary x)}) kids)]
+    (gobj/set row "dacitePath" path)
+    (when-not coll? (set! (.-disabled toggle) true))
+    (.addEventListener toggle "click"
+                       (fn [ev]
+                         (.preventDefault ev)
+                         (if (= "open" (.getAttribute row "data-state"))
+                           (do (.setAttribute row "data-state" "closed")
+                               (set! (.-hidden kids) true)
+                               (set! (.-textContent toggle) "▸")
+                               (.setAttribute toggle "aria-expanded" "false"))
+                           (do (when-not (= "true" (.getAttribute row "data-loaded"))
+                                 (xrow-children! kids path x)
+                                 (.setAttribute row "data-loaded" "true"))
+                               (.setAttribute row "data-state" "open")
+                               (set! (.-hidden kids) false)
+                               (set! (.-textContent toggle) "▾")
+                               (.setAttribute toggle "aria-expanded" "true")))))
+    (.addEventListener name-b "click"
+                       (fn [ev]
+                         (.preventDefault ev)
+                         (select! path)))
+    row))
+
+(defn- render-pane!
+  "One detail pane into the element `id`: its heading, path, type and
+   summary, a button that makes it the root, and its rows, each of which
+   reroots there."
+  [id heading {:keys [path type summary rows more]}]
+  (let [box (by-id id)
+        make-root (el "button" {:type "button" :class "reroot" :text "Make root"})
+        lst (el "ul" {:class "rows"})]
+    (set! (.-textContent box) "")
+    (.setAttribute box "data-path" (vx/path-text path))
+    (.appendChild box (el "h3" {:text heading}))
+    (.appendChild box (el "p" {:class "path muted" :text (vx/path-text path)}))
+    (.appendChild box (el "p" {} (el "span" {:class "type" :text (or type "")})
+                          (el "span" {:class "summary" :text (str " " summary)})))
+    (.addEventListener make-root "click" (fn [ev] (.preventDefault ev) (reroot! path)))
+    (.appendChild box make-root)
+    (if (seq rows)
+      (do (doseq [r rows]
+            (let [b (el "button" {:type "button" :class "sub" :data-label (:label r) :text (:label r)})]
+              (.addEventListener b "click" (fn [ev] (.preventDefault ev) (reroot! (:path r))))
+              (.appendChild lst (el "li" {:data-label (:label r)} b
+                                    (el "span" {:class "summary" :text (:summary r)})))))
+          (when (pos? more)
+            (.appendChild lst (el "li" {:class "more muted" :text (str "… " more " more")})))
+          (.appendChild box lst))
+      (when-not (#{"map" "vector" "set"} type)
+        (.appendChild box (el "pre" {:class "text" :text summary}))))))
+
+(defn- render-detail! []
+  (let [{:keys [xroot xstate]} @!ui
+        d (vx/detail xroot xstate)
+        key-box (by-id "detail-key")]
+    (if (:split? d)
+      (do (set! (.-hidden key-box) false)
+          (render-pane! "detail-key" "Key" (:key d))
+          (render-pane! "detail-value" "Value" (:value d)))
+      (do (set! (.-hidden key-box) true)
+          (set! (.-textContent key-box) "")
+          (render-pane! "detail-value" "Value" (:value d))))
+    (.setAttribute (by-id "detail-pane") "data-split" (str (boolean (:split? d))))
+    (doseq [row (array-seq (.querySelectorAll js/document "#explorer li.xrow"))]
+      (if (vx/same-path? (gobj/get row "dacitePath") (or (:selected xstate) (:root xstate)))
+        (.add (.-classList row) "selected")
+        (.remove (.-classList row) "selected")))))
+
+(defn- render-nav! []
+  (let [nav (by-id "navbar")
+        segs (vx/nav-segments (:xstate @!ui))]
+    (set! (.-textContent nav) "")
+    (doseq [[i seg] (map-indexed vector segs)]
+      (when (pos? i) (.appendChild nav (el "span" {:class "sep" :text "›"})))
+      (let [b (el "button" {:type "button" :class "seg" :data-index i
+                            :data-key (str (:key? seg)) :text (:label seg)})]
+        (when (:current? seg) (.setAttribute b "aria-current" "true"))
+        (.addEventListener b "click" (fn [ev] (.preventDefault ev) (reroot! (:path seg))))
+        (.appendChild nav b)))))
+
+(defn- render-explorer!
+  "The nav bar, the explorer tree from its root (opened one level), and
+   the detail pane."
+  []
+  (let [{:keys [xroot xstate]} @!ui
+        path (:root xstate)
+        x (vx/value-at xroot path)
+        tree (by-id "explorer")
+        row (xrow (if (empty? path) "root" (vx/step-label (peek path))) path x)]
+    (render-nav!)
+    (set! (.-textContent tree) "")
+    (.appendChild tree row)
+    (when (vx/collection? x)
+      (.click (.querySelector row "button.toggle")))
+    (render-detail!)))
+
+(defn- select! [path]
+  (swap! !ui update :xstate vx/select path)
+  (render-detail!))
+
+(defn- reroot! [path]
+  (swap! !ui update :xstate vx/reroot path)
+  (render-explorer!))
+
+(defn- clear-explorer! []
+  (swap! !ui assoc :xroot nil :xstate nil)
+  (doseq [id ["explorer" "navbar" "detail-value" "detail-key"]]
+    (when-let [e (by-id id)] (set! (.-textContent e) "")))
+  (when-let [k (by-id "detail-key")] (set! (.-hidden k) true))
+  (set-attr! "explorer-status" "data-code" "")
+  (set-text! "explorer-status" ""))
+
+(defn- explorer-fail! [e]
+  (let [msg (ex-message e)
+        shown (if (and (string? msg) (pos? (count msg))) msg (err-text e))]
+    (set-attr! "explorer-status" "data-code" "failed")
+    (set-text! "explorer-status" (str "explorer failed: " shown))
+    (js/console.log "explorer-status" (str "explorer failed: " shown))))
+
+(defn- render-explorer-for!
+  "Copy the fetched value into memory and show it in the explorer layout.
+   An error shows in `#explorer-status`, never in the Fetch status."
+  [hex]
+  (clear-explorer!)
+  (set-attr! "explorer-status" "data-code" "loading")
+  (-> (copy-reachable! (:store @!ui) (store/hex->hash hex))
+      (.then (fn [mem]
+               (swap! !ui assoc :xroot (v/wrap-hash mem (store/hex->hash hex)) :xstate (vx/init))
+               (render-explorer!)
+               (set-attr! "explorer-status" "data-code" "shown")))
+      (.catch explorer-fail!)))
+
+(defn- show-layout!
+  "Show the explorer layout (`\"explorer\"`) or the storage tree
+   (`\"storage\"`)."
+  [layout]
+  (let [explorer? (= layout "explorer")
+        b (by-id "layout-toggle")]
+    (set! (.-hidden (by-id "explorer-view")) (not explorer?))
+    (set! (.-hidden (by-id "storage-view")) explorer?)
+    (.setAttribute b "data-layout" layout)
+    (set! (.-textContent b) (if explorer? "Show storage layout" "Show explorer layout"))))
+
 (defn- fetch-hash!
   "Read and verify `hex`, then draw its tree. The Fetch is verified once
    its entries check out; the tree renders afterwards on its own."
@@ -616,6 +826,7 @@
                  (set-attr! "status" "data-code" "verified")
                  (set-text! "status" "verified")
                  (render-tree! hex)
+                 (render-explorer-for! hex)
                  nil)))))
 
 (defn- parse-field! []
@@ -708,6 +919,13 @@
       (.addEventListener open "click" (fn [e]
                                         (.preventDefault e)
                                         (run-ui! go-open!))))
+    (when-let [toggle (by-id "layout-toggle")]
+      (.addEventListener toggle "click"
+                         (fn [e]
+                           (.preventDefault e)
+                           (show-layout! (if (= "explorer" (.getAttribute toggle "data-layout"))
+                                           "storage"
+                                           "explorer")))))
     (when-let [prepare (by-id "prepare")]
       (.addEventListener prepare "click" (fn [e]
                                            (.preventDefault e)

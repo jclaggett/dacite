@@ -10,7 +10,7 @@
    The process does not learn the operator's `dacite://` name, and it
    does not publish a signaling URL.
 
-   It holds two values and prints each root and reachable entry count,
+   It holds three values and prints each root and reachable entry count,
    plus one hash it does not hold. Paste
    `dacite://<name>#urn:dacite:<hex>` into the page. A second hash is
    another `get` on the same channel. The absent hash is answered
@@ -57,6 +57,18 @@
   (v/map st
          "second" "m6.4-value-b"
          "nested" (v/vector st "one" "two")))
+
+(defn value-c
+  "The third value, for the explorer layout: named keys, a nested map
+   holding a set, a vector, and two collection keys (a vector and a map),
+   so the detail pane splits into key and value."
+  [st]
+  (v/map st
+         "title" "explorer-value-c"
+         "config" (v/map st "depth" 2 "tags" (v/set st "red" "blue"))
+         "list" (v/vector st "zero" "one" "two")
+         (v/vector st 1 2) "pair-key"
+         (v/map st "k" 1) (v/vector st "a" "b")))
 
 (defn- opt [args flag]
   (loop [a args]
@@ -113,17 +125,21 @@
   (let [st (store/mem-store)
         a (value-a st)
         b (value-b st)
+        c (value-c st)
         ha (v/hash a)
         hb (v/hash b)
         hex-a (store/hash->hex ha)
         hex-b (store/hash->hex hb)
         entries-a (count (gc/mark-reachable st ha))
-        entries-b (count (gc/mark-reachable st hb))]
+        entries-b (count (gc/mark-reachable st hb))
+        hex-c (store/hash->hex (v/hash c))
+        entries-c (count (gc/mark-reachable st (v/hash c)))]
     (when (or (<= entries-a 1) (<= entries-b 1) (= entries-a entries-b))
       (println "the two values need distinct counts above one")
       (js/process.exit 1))
     (when (or (= absent-hex hex-a)
               (= absent-hex hex-b)
+              (= absent-hex hex-c)
               (store/await (store/s-has? st (store/hex->hash absent-hex))))
       (println "absent hash is held")
       (js/process.exit 1))
@@ -131,13 +147,17 @@
      :hex-a hex-a
      :hex-b hex-b
      :entries-a entries-a
-     :entries-b entries-b}))
+     :entries-b entries-b
+     :hex-c hex-c
+     :entries-c entries-c}))
 
-(defn- print-held! [{:keys [hex-a hex-b entries-a entries-b]}]
+(defn- print-held! [{:keys [hex-a hex-b hex-c entries-a entries-b entries-c]}]
   (println "value-a" hex-a)
   (println "entries-a" entries-a)
   (println "value-b" hex-b)
   (println "entries-b" entries-b)
+  (println "value-c" hex-c)
+  (println "entries-c" entries-c)
   (println "absent" absent-hex))
 
 (defn- start-responder [st conn]
