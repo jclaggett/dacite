@@ -484,11 +484,19 @@
     (set-text! "tree-status" (str "tree failed: " shown))
     (js/console.log "tree-status" (str "tree failed: " shown))))
 
+(defn- tree-ok!
+  "Clear `#tree-status` after a successful render or a successful open,
+   including a retry after a failed one."
+  []
+  (set-attr! "tree-status" "data-code" "shown")
+  (set-text! "tree-status" ""))
+
 (defn- open-row!
   "Open `row` (the entry `e`): its children, each hash read before its row
    is built, in order. A click while the row is loading does nothing (its
    toggle is disabled), and a load after a failed one starts from an empty
-   list, so the children are never added twice."
+   list, so the children are never added twice. A failed open hides the
+   empty list. A successful open, including a retry, clears `#tree-status`."
   [row e]
   (let [kids (.querySelector row "ul.kids")
         toggle (.querySelector row "button.toggle")
@@ -507,7 +515,9 @@
         (set! (.-textContent toggle) "▾")
         (.setAttribute toggle "aria-expanded" "true")
         (if (= "true" (.getAttribute row "data-loaded"))
-          (do (.setAttribute row "data-state" "open") (js/Promise.resolve nil))
+          (do (.setAttribute row "data-state" "open")
+              (tree-ok!)
+              (js/Promise.resolve nil))
           (do
             (.setAttribute row "data-state" "loading")
             (set! (.-disabled toggle) true)
@@ -525,9 +535,11 @@
                 (.then (fn [_]
                          (.setAttribute row "data-loaded" "true")
                          (.setAttribute row "data-state" "open")
-                         (set! (.-disabled toggle) false)))
+                         (set! (.-disabled toggle) false)
+                         (tree-ok!)))
                 (.catch (fn [err]
                           (set! (.-textContent kids) "")
+                          (set! (.-hidden kids) true)
                           (.setAttribute row "data-state" "failed")
                           (set! (.-textContent toggle) "▸")
                           (.setAttribute toggle "aria-expanded" "false")
@@ -585,7 +597,7 @@
       (.then (fn [row]
                (.appendChild (by-id "tree") row)
                (show-raw! hex (get @(:entries @!ui) hex))
-               (set-attr! "tree-status" "data-code" "shown")))
+               (tree-ok!)))
       (.catch tree-fail!)))
 
 (defn- fetch-hash!

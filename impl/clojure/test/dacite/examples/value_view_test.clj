@@ -35,6 +35,9 @@
 (deftest raw-edn-u64-is-unsigned
   (run-check "raw-edn-u64-is-unsigned"))
 
+(deftest u64-run-and-repeat-leaves-are-unsigned
+  (run-check "u64-run-and-repeat-leaves-are-unsigned"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

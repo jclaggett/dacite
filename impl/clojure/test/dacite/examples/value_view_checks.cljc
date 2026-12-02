@@ -228,9 +228,39 @@
         (is (some #(str/includes? % tag) edns) "the inlined u64 is tagged unsigned")
         (is (not-any? #(str/includes? % ":body -1") edns) "never signed")))))
 
+(defn- literal-leaves
+  "Every inlined literal label reachable from `val`."
+  [st val]
+  (let [walk (fn walk [e]
+               (mapcat (fn [c]
+                         (if (:literal c)
+                           [(:literal c)]
+                           (walk (store/require-node st (store/hex->hash (:hash c))))))
+                       (vv/children e)))]
+    (walk (store/require-node st (v/hash val)))))
+
+(defn u64-run-and-repeat-leaves-are-unsigned
+  [_]
+  (let [st (store/mem-store)
+        maxv (v/u64 st host/max-u64)
+        tag "#dacite/u64 \"18446744073709551615\""
+        repeats (literal-leaves st (apply v/vector st (repeat 19 maxv)))
+        runs (literal-leaves st (apply v/vector st (map #(v/u64 st %) [2 host/max-u64 3 host/max-u64 5])))]
+    (testing "a repeat of max-u64"
+      (is (some #(re-find (re-pattern (str "\\d+ × u64 " tag)) %) repeats)
+          (str "unsigned tag in " (pr-str repeats)))
+      (is (not-any? #(str/includes? % "-1") repeats) "never signed"))
+    (testing "a run of u64s that includes max-u64"
+      (is (some #(and (str/includes? % "run of u64") (str/includes? % tag)) runs)
+          (str "unsigned tag in " (pr-str runs)))
+      (is (not-any? #(str/includes? % "-1") runs) "never signed")
+      (is (some #(= % (str "run of u64 [" tag " #dacite/u64 \"3\" " tag " #dacite/u64 \"5\"]")) runs)
+          "the same text on every host"))))
+
 (def checks
   {"cut-counts-code-points" cut-counts-code-points
    "raw-edn-u64-is-unsigned" raw-edn-u64-is-unsigned
+   "u64-run-and-repeat-leaves-are-unsigned" u64-run-and-repeat-leaves-are-unsigned
    "scalars-render-as-themselves" scalars-render-as-themselves
    "strings-render-as-text" strings-render-as-text
    "map-and-vector-step-one-hash-at-a-time" map-and-vector-step-one-hash-at-a-time
