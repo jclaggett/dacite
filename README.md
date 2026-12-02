@@ -97,6 +97,16 @@ clojure -M:sync -- ls
 clojure -M:sync -- cat readme.txt
 ```
 
+Performance baselines for storage and wire transfer (not part of the tests;
+numbers are saved under `bench-results/` so runs can be compared, see
+[perf-baseline](docs/design/perf-baseline.md)):
+
+```bash
+npm run bench:storage                  # nbb: memory, file, LMDB
+npm run bench:wire                     # nbb: sync, then re-sync after a change
+(cd impl/clojure && clojure -M:bench -- all)   # the same on the JVM
+```
+
 See [Config](https://dacite.io/book/tutorial/config.html) ([source](docs/book/tutorial/config.md)),
 [Versioned notes](https://dacite.io/book/tutorial/notes.html) ([source](docs/book/tutorial/notes.md)),
 [Event log](https://dacite.io/book/tutorial/event-log.html) ([source](docs/book/tutorial/event-log.md)),
