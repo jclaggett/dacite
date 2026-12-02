@@ -91,6 +91,7 @@
          :entries (atom {})
          :xroot nil
          :xstate nil
+         :explorer-gen 0
          :selected nil
          :busy? false}))
 
@@ -623,11 +624,14 @@
 (defn- copy-reachable!
   "A Promise of a mem-store holding every entry reachable from `root` in
    the page's store `st` (all verified by the Fetch), so the explorer can
-   read the value synchronously."
-  [st root]
+   read the value synchronously. `stale?` is checked between steps; when
+   it is true the copy stops and the promise resolves to nil."
+  [st root stale?]
   (let [mem (store/mem-store)]
     (letfn [(step [queue seen]
-              (if (pos? (count queue))
+              (cond
+                (stale?) nil
+                (pos? (count queue))
                 (let [h (nth queue 0)
                       queue (subvec queue 1)
                       hk (gc/hash-key h)]
@@ -636,12 +640,15 @@
                     (chain/then
                      (store/s-get st h)
                      (fn [node]
-                       (when (nil? node)
-                         (throw (ex-info "a reachable entry is missing" {:reason :missing :hash hk})))
-                       (store/await (store/s-put mem h node))
-                       (step (into queue (remove nil?) (or (types/child-hashes node) []))
-                             (conj seen hk))))))
-                mem))]
+                       (if (stale?)
+                         nil
+                         (do
+                           (when (nil? node)
+                             (throw (ex-info "a reachable entry is missing" {:reason :missing :hash hk})))
+                           (store/await (store/s-put mem h node))
+                           (step (into queue (remove nil?) (or (types/child-hashes node) []))
+                                 (conj seen hk))))))))
+                :else mem))]
       (chain/native (step [root] #{})))))
 
 (declare reroot! select! xrow)
@@ -653,7 +660,7 @@
     (doseq [r rows]
       (.appendChild kids (xrow (:label r) (conj path (:step r)) (:value r))))
     (when (pos? more)
-      (.appendChild kids (el "li" {:class "more muted" :text (str "… " more " more")})))))
+      (.appendChild kids (el "li" {:class "more muted" :text (vx/more-text more)})))))
 
 (defn- xrow
   "One explorer row: a toggle when the value is a collection, its short
@@ -713,7 +720,7 @@
               (.appendChild lst (el "li" {:data-label (:label r)} b
                                     (el "span" {:class "summary" :text (:summary r)})))))
           (when (pos? more)
-            (.appendChild lst (el "li" {:class "more muted" :text (str "… " more " more")})))
+            (.appendChild lst (el "li" {:class "more muted" :text (vx/more-text more)})))
           (.appendChild box lst))
       (when-not (#{"map" "vector" "set"} type)
         (.appendChild box (el "pre" {:class "text" :text summary}))))))
@@ -772,7 +779,7 @@
   (render-explorer!))
 
 (defn- clear-explorer! []
-  (swap! !ui assoc :xroot nil :xstate nil)
+  (swap! !ui (fn [s] (-> s vx/next-gen (assoc :xroot nil :xstate nil))))
   (doseq [id ["explorer" "navbar" "detail-value" "detail-key"]]
     (when-let [e (by-id id)] (set! (.-textContent e) "")))
   (when-let [k (by-id "detail-key")] (set! (.-hidden k) true))
@@ -788,16 +795,25 @@
 
 (defn- render-explorer-for!
   "Copy the fetched value into memory and show it in the explorer layout.
-   An error shows in `#explorer-status`, never in the Fetch status."
+   An error shows in `#explorer-status`, never in the Fetch status. A
+   later Fetch bumps `:explorer-gen` (in `clear-explorer!`); a stale
+   copy or error is ignored and does not write the store or the DOM."
   [hex]
   (clear-explorer!)
-  (set-attr! "explorer-status" "data-code" "loading")
-  (-> (copy-reachable! (:store @!ui) (store/hex->hash hex))
-      (.then (fn [mem]
-               (swap! !ui assoc :xroot (v/wrap-hash mem (store/hex->hash hex)) :xstate (vx/init))
-               (render-explorer!)
-               (set-attr! "explorer-status" "data-code" "shown")))
-      (.catch explorer-fail!)))
+  (let [gen (vx/current-gen @!ui)]
+    (set-attr! "explorer-status" "data-code" "loading")
+    (-> (copy-reachable! (:store @!ui) (store/hex->hash hex)
+                         #(vx/stale-gen? @!ui gen))
+        (.then (fn [mem]
+                 (when mem
+                   (let [s (swap! !ui vx/commit-explorer gen
+                                  (v/wrap-hash mem (store/hex->hash hex)))]
+                     (when-not (vx/stale-gen? s gen)
+                       (render-explorer!)
+                       (set-attr! "explorer-status" "data-code" "shown"))))))
+        (.catch (fn [e]
+                  (when-not (vx/stale-gen? @!ui gen)
+                    (explorer-fail! e)))))))
 
 (defn- show-layout!
   "Show the explorer layout (`\"explorer\"`) or the storage tree

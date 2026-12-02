@@ -26,6 +26,12 @@
 (deftest detail-splits-a-compound-key
   (run-check "detail-splits-a-compound-key"))
 
+(deftest cap-and-overflow-row
+  (run-check "cap-and-overflow-row"))
+
+(deftest stale-explorer-copy-is-ignored
+  (run-check "stale-explorer-copy-is-ignored"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

@@ -48,6 +48,11 @@
     (is (= "#{2 members}" (x/label (v/get (v/get root "config") "tags"))))
     (is (= "[]" (x/label (v/vector st))))
     (is (= "{}" (x/label (v/map st))))
+    (is (= "#{}" (x/label (v/set st))) "an empty set")
+    (let [bs #?(:clj (byte-array (map unchecked-byte [1 2 3]))
+                :cljs (js/Uint8Array.from #js [1 2 3]))]
+      (is (= "<3 bytes>" (x/label (v/blob st bs))) "a blob's label")
+      (is (= "3 bytes" (x/summary (v/blob st bs)))))
     (is (= "nil" (x/label (v/null st))))
     (is (= "true" (x/label (v/bool st true))))
     (is (:compound-key? (row rows "[2 items]")))
@@ -139,8 +144,52 @@
     (is (:split? (x/detail root (x/select (x/init) [{:step :val :key k-vec}]))))
     (is (= (pr-str "pair-key") (get-in (x/detail root (x/select (x/init) [{:step :val :key k-vec}])) [:value :summary])))))
 
+(defn cap-and-overflow-row
+  [_]
+  (let [st (store/mem-store)
+        n (+ x/max-children 5)
+        xs (apply v/vector st (range n))
+        {:keys [rows more]} (x/children xs)
+        pane (x/pane xs [])]
+    (is (= x/max-children (count rows)))
+    (is (= 5 more))
+    (is (= "0" (:label (first rows))))
+    (is (= (str (dec x/max-children)) (:label (last rows))))
+    (is (= 5 (:more pane)))
+    (is (= "… 5 more" (x/more-text more)))
+    (is (nil? (x/more-text 0)))
+    (is (nil? (x/more-text (:more (x/children (apply v/vector st (range x/max-children))))))
+        "exactly the cap hides nothing")
+    (is (zero? (:more (x/children (v/vector st)))))))
+
+(defn stale-explorer-copy-is-ignored
+  [_]
+  (let [st (store/mem-store)
+        a (v/map st "first" 1)
+        b (v/map st "second" 2)
+        s0 (x/next-gen {})
+        g0 (x/current-gen s0)
+        s1 (x/next-gen s0)
+        g1 (x/current-gen s1)
+        stale (x/commit-explorer s1 g0 a)
+        fresh (x/commit-explorer s1 g1 b)]
+    (is (pos? g0))
+    (is (= (inc g0) g1))
+    (is (x/stale-gen? s1 g0) "a later fetch makes the earlier gen stale")
+    (is (not (x/stale-gen? s1 g1)))
+    (is (nil? (:xroot stale)) "a stale copy does not write the explorer")
+    (is (nil? (:xstate stale)))
+    (is (= (store/hash->hex (v/hash b)) (store/hash->hex (v/hash (:xroot fresh))))
+        "the current gen's copy is kept")
+    (is (= [] (get-in fresh [:xstate :root])))
+    (let [after-b (x/commit-explorer fresh g0 a)]
+      (is (= (store/hash->hex (v/hash b)) (store/hash->hex (v/hash (:xroot after-b))))
+          "a late stale copy does not replace a newer root"))))
+
 (def checks
   {"labels-are-nameified" labels-are-nameified
    "paths-step-into-values-and-keys" paths-step-into-values-and-keys
    "reroot-and-nav-bar" reroot-and-nav-bar
-   "detail-splits-a-compound-key" detail-splits-a-compound-key})
+   "detail-splits-a-compound-key" detail-splits-a-compound-key
+   "cap-and-overflow-row" cap-and-overflow-row
+   "stale-explorer-copy-is-ignored" stale-explorer-copy-is-ignored})
