@@ -102,6 +102,12 @@
 
 (defn close-session! [cl peer] (settled (c/close-session! cl peer)))
 
-(defn responder [opts] (r/responder (wrap opts)))
+(defn responder
+  "A responder over `opts` (see `wrap`). It sends node items only
+   (`:literals? false`) unless `opts` say otherwise: the pacing and flow
+   checks need many small items. Literals have their own checks
+   (`dacite.peer.literal-checks`)."
+  [opts]
+  (r/responder (merge {:literals? false} (wrap opts))))
 
 (defn responder-on-frame! [rs peer bs] (settled (r/on-frame! rs peer bs)))

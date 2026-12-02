@@ -608,15 +608,21 @@
     (store/completed this)))
 
 (defn literal-entries
-  "Every [hash entry] `materialize-literal!` writes for `type` and `body`.
+  "Every [hash entry] a receiver needs to hold the value of `type` and `body`:
+   the entries `materialize-literal!` writes that the value reaches, in the
+   order they were written.
 
-   The pairs are those writes. Nothing scans a store afterwards."
+   Building a value writes the nodes of every step on the way (a vector built
+   one element at a time leaves one spine per element); only what the final
+   root reaches is kept, so the receiver stores the value and no garbage."
   [type body]
   (let [acc (atom {:order [] :by {}})
-        st (->WrittenStore (store/mem-store) acc)]
-    (materialize-literal! st type body)
-    (let [{:keys [order by]} @acc]
-      (mapv by order))))
+        inner (store/mem-store)
+        st (->WrittenStore inner acc)
+        root (materialize-literal! st type body)
+        live (gc/mark-reachable inner root)
+        {:keys [order by]} @acc]
+    (into [] (comp (filter #(contains? live %)) (map by)) order)))
 
 (defn- literal-round-trips?
   "True if materializing form yields exactly h."

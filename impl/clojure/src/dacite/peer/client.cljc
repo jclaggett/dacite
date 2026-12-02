@@ -8,8 +8,10 @@
    Spec: docs/spec/peer-v1.md §12.2 (C01, C02, C45), §12.4 (session end, C16),
    §12.8 (verification), §12.9 (C35), §12.11 (C41). M1.2 slices 1 and 2.
 
-   **`ack` (M4.2).** When a stream ends, the hashes it stored are acked in
-   batches of at most 256. `ack` is a hint. A page the client does not hold
+   **`ack` (M4.2).** When a stream ends with the hash that was asked for stored
+   and verified, that hash is acked: the roots the client asked for, not every
+   page (a literal item stores a whole value, and the sender records what it
+   sent, so naming each page only costs bytes). `ack` is a hint. A page the client does not hold
    is recovered by a new `get` of that hash: the root of a `get` is always
    sent (C20). There is no wire `forget`. The item reader uses the negotiated
    `max-item` and literal cap, so a length past what the session agreed is
@@ -497,20 +499,18 @@
                                     :bad-item)})))))
 
 (defn- send-acks!
-  "Ack the hashes this session has stored and not yet acked, in batches of
-   256 (C23). The peer may ignore them. A hint, sent when a stream ends."
-  [c peer-id]
+  "Ack `hash`, the root this session asked for and now holds, once. The peer
+   may ignore it. A hint, sent when its stream ends. Only requested roots are
+   acked, not every page stored (the peer records what it sent; spec 6.4, C23)."
+  [c peer-id hash]
   (when (open? c peer-id)
-    (let [verified (get-in @(:state c) [:sessions peer-id :verified])
-          acked (get-in @(:state c) [:sessions peer-id :acked] #{})
-          pending (into [] (remove #(contains? acked %)) (keys verified))]
-      (when (seq pending)
-        (doseq [batch (partition-all 256 pending)]
-          ((:send! c) peer-id
-           {:type :ack :stream 0
-            :value {"hashes" (mapv msg/hash-ref batch)}}))
-        (swap! (:state c) update-in [:sessions peer-id :acked]
-               (fnil into #{}) pending)))))
+    (let [hk (gc/hash-key hash)
+          acked (get-in @(:state c) [:sessions peer-id :acked] #{})]
+      (when-not (contains? acked hk)
+        ((:send! c) peer-id
+         {:type :ack :stream 0
+          :value {"hashes" [(msg/hash-ref hk)]}})
+        (swap! (:state c) update-in [:sessions peer-id :acked] (fnil conj #{}) hk)))))
 
 (defn- finish-stream!
   "The stream ended (FIN). Its headers are checked (`finish!`) or, when the
@@ -530,7 +530,7 @@
                          (-> s
                              (update-in [:sessions peer-id :table] frame/close-stream sid)
                              (update-in [:sessions peer-id :streams] dissoc sid))))
-          (send-acks! c peer-id)
+          (when had (send-acks! c peer-id hash))
           (cond
             had (swap! state (fn [s] (-> s (update :done conj hk) (update :wanted dissoc hk))))
             served? (retry! c hk)

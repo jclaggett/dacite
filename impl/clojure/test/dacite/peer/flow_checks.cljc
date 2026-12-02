@@ -1011,6 +1011,7 @@
         sent (atom [])
         closed (atom [])
         r (responder/responder {:store st
+                                :literals? false
                                 :now (fn [] @clock)
                                 :send! (fn [_ bs] (swap! sent conj bs))
                                 :close! (fn [p] (swap! closed conj p))})

@@ -99,16 +99,27 @@
               "the same entries and bytes on every backend"))))))
 
 (defn wire-resync-moves-less-than-a-cold-read
+  "A re-sync never costs more than a cold read of the changed value, and costs
+   less when the value is more than a small literal: the smoke `small-map` is
+   one literal either way (the responder sends the shorter of the literal and
+   the node items it still needs), so there the two are equal."
   [_]
-  (let [rows (perf/wire-rows :smoke ["small-map" "large-blob"])]
-    (is (= ["small-map" "large-blob"] (map :fixture rows)) "the fixtures asked for")
-    (doseq [{:keys [fixture entries cold resync cold-changed] :as row} rows]
+  (let [fixtures #?(:clj ["small-map" "large-blob"]
+                    ;; nbb interprets the hash: a 6 KB blob is sent and rebuilt as
+                    ;; a literal four times here, about 4 s. The blob case is the
+                    ;; JVM's; `literal-checks` has the node fallback on both.
+                    :cljs ["small-map"])
+        rows (perf/wire-rows :smoke fixtures)]
+    (is (= fixtures (map :fixture rows)) "the fixtures asked for")
+    (doseq [{:keys [fixture entries cold resync cold-changed] :as row} rows
+            :let [less (if (= fixture "small-map") <= <)]]
       (testing fixture
         (is (every? :done? [cold resync cold-changed]) "every transfer finished")
         (is (= entries (:entries cold)) "a cold read stores every entry")
-        (is (< (:entries resync) (:entries cold-changed)) "a re-sync stores fewer entries")
-        (is (< (:bytes resync) (:bytes cold-changed)) "and carries fewer bytes")
-        (is (pos? (:saved-pct row)) "the saving is positive")
+        (is (less (:entries resync) (:entries cold-changed)) "a re-sync stores fewer entries")
+        (is (less (:bytes resync) (:bytes cold-changed)) "and carries fewer bytes")
+        (is (if (= fixture "small-map") (>= (:saved-pct row) 0) (pos? (:saved-pct row)))
+            "the saving is positive")
         (is (= (:raw-bytes row) (:raw-bytes cold)) "a cold read is against the whole raw value")
         (is (= (:raw-bytes-changed row) (:raw-bytes cold-changed)) "so is the changed one")
         (is (= (:raw-bytes-change row) (:raw-bytes resync)) "a re-sync is against the changed data only")

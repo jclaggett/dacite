@@ -83,37 +83,56 @@
    (receivers take up to `max-item`). With `:strict-node-cap? true` it
    throws ex-info {:reason :node-too-large} instead.
 
+   `:literals? false` sends node items only (default true).
+
+   `:held` is a set of hex keys the receiver is believed to hold (the
+   responder's sent-hash record, C19). They are not sent again, except the
+   root, which is always sent (C20), and a literal is chosen against only the
+   node items the receiver does not hold: a value the receiver holds part of
+   keeps its node items when those are fewer bytes than the literal, so dedup
+   still wins, and is sent as a literal when that is shorter. A literal
+   carries the whole value, held parts included: the receiver rebuilds,
+   re-fuses and verifies it (3.3), and storing a node it has is a no-op.
+
    Returns {:items [bytes] :encs [:node|:literal] :hashes [hash]
-            :oversized [{:hash :len}]}. Code that sends the items (the M1.2
+            :covers [#{hex-key}] :oversized [{:hash :len}]}. `:covers` is, per
+   item, the hex keys the receiver holds once the item is stored: the node
+   itself, or every node a literal realizes. Code that sends the items (the M1.2
    session) MUST look at `:oversized`: with the default it is the only
    sign that a node item will not fit a peer's smallest frame."
   ([st root] (encode-value st root {}))
-  ([st root {:keys [max-frame-bytes strict-node-cap?]
-             :or {max-frame-bytes frame/max-frame}}]
+  ([st root {:keys [max-frame-bytes strict-node-cap? held literals?]
+             :or {max-frame-bytes frame/max-frame literals? true}}]
    (binding [bin/*node-wire-cache* (atom {})]
    (let [cap (frame/max-literal-item max-frame-bytes)
          cache (atom {})
          order (reveal/page-order st root)
-         ;; decide in reveal order (header first); that is also the sending order
+         root-hk (gc/hash-key root)
+         ;; decide in reveal order (header first); that is also the sending order.
+         ;; `covered` starts as what the receiver holds: it costs nothing in the
+         ;; literal comparison and is not sent, but the root always is (C20).
          {:keys [picks]}
          (reduce
           (fn [{:keys [covered picks] :as acc} h]
-            (if (contains? covered (gc/hash-key h))
+            (if (and (contains? covered (gc/hash-key h)) (not= root-hk (gc/hash-key h)))
               acc
               (let [entry (store/await (store/s-get st h))
-                    item (pack/encode-item st h entry
-                                           {:max-literal cap :shorter-wins? true
-                                            :covered covered :cache cache})
+                    item (when literals?
+                           (pack/encode-item st h entry
+                                             {:max-literal cap :shorter-wins? true
+                                              :covered covered :cache cache}))
                     lit (when (and (= :literal (:encoding item))
                                    (not (has-ref? (:body item))))
                           (bin/encode-item {:enc :literal :hash h
                                             :literal {:type (:type item) :body (:body item)}}))]
                 (if lit
-                  {:covered (into covered (gc/mark-reachable st h))
-                   :picks (conj picks {:hash h :enc :literal :bytes lit})}
+                  (let [reach (gc/mark-reachable st h)]
+                    {:covered (into covered reach)
+                     :picks (conj picks {:hash h :enc :literal :bytes lit :covers reach})})
                   {:covered (conj covered (gc/hash-key h))
-                   :picks (conj picks {:hash h :enc :node :bytes (node-bytes st h)})}))))
-          {:covered #{} :picks []}
+                   :picks (conj picks {:hash h :enc :node :bytes (node-bytes st h)
+                                       :covers #{(gc/hash-key h)}})}))))
+          {:covered (set held) :picks []}
           order)
          oversized (into []
                          (comp (filter #(and (= :node (:enc %))
@@ -127,6 +146,7 @@
      {:items (mapv :bytes picks)
       :encs (mapv :enc picks)
       :hashes (mapv :hash picks)
+      :covers (mapv :covers picks)
       :oversized oversized}))))
 
 ;; =============================================================================
