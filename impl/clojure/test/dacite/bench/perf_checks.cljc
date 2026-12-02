@@ -25,9 +25,54 @@
   (doseq [fx (perf/fixtures :smoke)]
     (testing (:name fx)
       (let [a (store/mem-store) b (store/mem-store)
-            xa ((:build fx) a)]
-        (is (= (hex xa) (hex ((:build fx) b))) "the same value every time")
-        (is (not= (hex xa) (hex ((:change fx) a xa))) "the change is a different value")))))
+            xa (perf/build fx a)]
+        (is (= (hex xa) (hex (perf/build fx b))) "the same value every time")
+        (is (not= (hex xa) (hex (perf/build-changed fx a))) "the change is a different value")))))
+
+(defn- texts-equal?
+  "Raw size is the UTF-8 length of the compact EDN text."
+  [x]
+  (= (perf/raw-size x) (perf/utf8-len (perf/compact-edn x))))
+
+(defn overhead-is-measured-against-the-raw-payload
+  [_]
+  (testing "raw size"
+    (is (= 7 (perf/raw-size {"a" 1})) "{\"a\" 1}")
+    (is (= 2 (perf/raw-size [])) "[]")
+    (is (= 28 (perf/raw-size {"b" [1 22] "a" "xy" "c" {}})) "no commas, three entries")
+    (is (= "{\"a\" \"xy\" \"b\" [1 22] \"c\" {}}" (perf/compact-edn {"b" [1 22] "a" "xy" "c" {}}))
+        "entries in key order, one space")
+    (is (= 6 (perf/raw-size "é\"")) "UTF-8 bytes of the quoted, escaped string: é is two")
+    (is (= 6000 (perf/raw-size (perf/seeded-bytes 6000 4))) "a blob is its length")
+    (is (= 4 (perf/raw-size [-1])) "a negative integer keeps its sign")
+    (doseq [fx (perf/fixtures :smoke)
+            :when (not= "large-blob" (:name fx))]
+      (is (texts-equal? ((:plain fx))) (str (:name fx) ": size is the text length"))
+      (is (texts-equal? ((:plain-changed fx))) (str (:name fx) " changed: size is the text length"))))
+  (testing "changed data"
+    (is (= 0 (perf/changed-size {"a" 1} {"a" 1})) "nothing changed")
+    (is (= 7 (perf/changed-size {"a" 1} {"a" 1 "bb" 22})) "a new entry: key, space, value")
+    (is (= 2 (perf/changed-size {"a" [1 2 3]} {"a" [1 -1 3]})) "one element, found by path")
+    (is (= 3 (perf/changed-size [1 2] [1 2 333])) "an added element")
+    (is (= 0 (perf/changed-size {"a" 1 "b" 2} {"a" 1})) "a removed key counts nothing")
+    (is (= 1 (perf/changed-size (perf/seeded-bytes 50 1) (perf/bump-byte (perf/seeded-bytes 50 1) 7)))
+        "a blob: the bytes that differ")
+    (is (= 3 (perf/changed-size 5 100)) "a replaced scalar is the new one")
+    (doseq [fx (perf/fixtures :smoke)]
+      (let [c (perf/changed-size ((:plain fx)) ((:plain-changed fx)))]
+        (is (pos? c) (str (:name fx) ": something changed"))
+        (is (< c (perf/raw-size ((:plain fx)))) (str (:name fx) ": less than the whole")))))
+  (testing "percent and flag"
+    (is (= 100.0 (perf/overhead-pct 200 100)) "twice the raw is 100%")
+    (is (= -50.0 (perf/overhead-pct 50 100)) "smaller than raw is negative")
+    (is (nil? (perf/overhead-pct 5 0)) "no raw, no percentage")
+    (is (nil? (perf/overhead-pct nil 5)) "nothing stored (memory has no disk)")
+    (is (= "!" (perf/overhead-flag 100.1 nil)) "just over 100% is flagged")
+    (is (= "" (perf/overhead-flag 100.0 5.0)) "100% is not over")
+    (is (= "" (perf/overhead-flag 10.0 nil)) "10% does not meet the target")
+    (is (= "ok" (perf/overhead-flag 9.9 nil 0.0)) "under 10% on every figure")
+    (is (= "!" (perf/overhead-flag 5.0 250.0)) "one figure over is enough")
+    (is (= "" (perf/overhead-flag nil)) "no figure, no mark")))
 
 (defn storage-measures-every-fixture-on-every-backend
   [_]
@@ -40,6 +85,11 @@
         "memory and file are measured for every fixture")
     (is (every? #(and (:read-ok? %) (pos? (:entries %)) (pos? (:bytes %))) measured)
         "everything written is read back")
+    (is (every? #(and (pos? (:raw-bytes %))
+                      (= (perf/overhead-pct (:bytes %) (:raw-bytes %)) (:overhead-pct %))
+                      (= (perf/overhead-pct (:disk-bytes %) (:raw-bytes %)) (:disk-overhead-pct %)))
+                measured)
+        "raw bytes, and overhead as (stored - raw) / raw for the wire bytes and the disk bytes")
     (is (every? #(some? (:disk-bytes %)) (remove #(= "mem" (:backend %)) measured))
         "a disk backend has a size on disk")
     (doseq [fx names]
@@ -59,6 +109,13 @@
         (is (< (:entries resync) (:entries cold-changed)) "a re-sync stores fewer entries")
         (is (< (:bytes resync) (:bytes cold-changed)) "and carries fewer bytes")
         (is (pos? (:saved-pct row)) "the saving is positive")
+        (is (= (:raw-bytes row) (:raw-bytes cold)) "a cold read is against the whole raw value")
+        (is (= (:raw-bytes-changed row) (:raw-bytes cold-changed)) "so is the changed one")
+        (is (= (:raw-bytes-change row) (:raw-bytes resync)) "a re-sync is against the changed data only")
+        (is (< (:raw-bytes resync) (:raw-bytes cold-changed)) "which is less")
+        (is (every? #(= (perf/overhead-pct (:bytes %) (:raw-bytes %)) (:overhead-pct %))
+                    [cold resync cold-changed])
+            "overhead is (bytes - raw) / raw")
         (is (<= (:resp-bytes cold) (:bytes cold)) "the responder's share is part of the whole")))))
 
 (defn tables-are-aligned-and-the-run-is-saved
@@ -77,7 +134,8 @@
       (is (= 2 (count (filter #(str/starts-with? % "fixture") (mapcat identity tables)))) "two headers")
       (doseq [t tables
               :let [body (filter #(and (not (str/blank? %)) (not (str/starts-with? % "skipped"))
-                                       (not (str/starts-with? % "saved")) (not (str/starts-with? % "(")))
+                                       (not (str/starts-with? % "saved")) (not (str/starts-with? % "("))
+                                       (not (str/starts-with? % "ovh%")))
                                  (rest t))]
               :when (seq body)]
         (is (= 1 (count (set (map count body)))) "every row is as wide as the header")))
@@ -94,6 +152,7 @@
 
 (def checks
   {"fixtures-are-deterministic" fixtures-are-deterministic
+   "overhead-is-measured-against-the-raw-payload" overhead-is-measured-against-the-raw-payload
    "storage-measures-every-fixture-on-every-backend" storage-measures-every-fixture-on-every-backend
    "wire-resync-moves-less-than-a-cold-read" wire-resync-moves-less-than-a-cold-read
    "tables-are-aligned-and-the-run-is-saved" tables-are-aligned-and-the-run-is-saved})

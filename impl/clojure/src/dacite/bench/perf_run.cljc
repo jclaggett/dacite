@@ -50,28 +50,50 @@
                             (str/join "  " (map (fn [w] (apply str (repeat w "-"))) widths))]
                            (map line rows)))))
 
+(defn- fmt-ovh
+  "An overhead percentage: one decimal under 1000%, whole above."
+  [x]
+  (cond (nil? x) "-"
+        (< (Math/abs (double x)) 1000) (str (/ (Math/round (* 10.0 x)) 10.0) "%")
+        :else (str (fmt-int (Math/round (double x))) "%")))
+
+(def legend
+  "What the overhead columns and the flag mean."
+  (str "ovh% = (stored or sent - raw) / raw, raw being the plain data as compact EDN"
+       " (resync: only the data that changed). flag: ! over 100%, ok under 10%."
+       " See docs/design/perf-baseline.md."))
+
 (defn storage-table [rows]
   (str
-   (table ["fixture" "backend" "entries" "bytes" "disk-bytes" "build-ms" "write-ms" "read-ms"]
-         (for [r rows]
-           (if (:skipped r)
-             [(:fixture r) (:backend r) "skipped" "-" "-" "-" "-" "-"]
-             [(:fixture r) (:backend r) (fmt-int (:entries r)) (fmt-int (:bytes r))
-              (fmt-int (:disk-bytes r)) (fmt-ms (:build-ms r)) (fmt-ms (:write-ms r))
-              (fmt-ms (:read-ms r))]))
-         2)
+   (table ["fixture" "backend" "entries" "raw-bytes" "bytes" "ovh%" "disk-bytes" "disk-ovh%" "flag"
+           "build-ms" "write-ms" "read-ms"]
+          (for [r rows]
+            (if (:skipped r)
+              [(:fixture r) (:backend r) "skipped" "-" "-" "-" "-" "-" "" "-" "-" "-"]
+              [(:fixture r) (:backend r) (fmt-int (:entries r)) (fmt-int (:raw-bytes r))
+               (fmt-int (:bytes r)) (fmt-ovh (:overhead-pct r))
+               (fmt-int (:disk-bytes r)) (fmt-ovh (:disk-overhead-pct r))
+               (perf/overhead-flag (:overhead-pct r) (:disk-overhead-pct r))
+               (fmt-ms (:build-ms r)) (fmt-ms (:write-ms r)) (fmt-ms (:read-ms r))]))
+          2)
    (apply str (for [[be reason] (distinct (keep (fn [r] (when (:skipped r) [(:backend r) (:skipped r)])) rows))]
-                (str "\nskipped " be ": " reason)))))
+                (str "\nskipped " be ": " reason)))
+   "\n" legend))
 
 (defn wire-table [rows]
-  (table ["fixture" "phase" "entries" "msgs" "bytes" "resp-bytes" "ms" "saved vs cold-changed"]
-         (for [r rows
-               phase [:cold :resync :cold-changed]
-               :let [x (get r phase)]]
-           [(:fixture r) (name phase) (fmt-int (:entries x)) (fmt-int (:msgs x))
-            (fmt-int (:bytes x)) (fmt-int (:resp-bytes x)) (fmt-ms (:ms x))
-            (if (= phase :resync) (fmt-pct (:saved-pct r)) "")])
-         2))
+  (str
+   (table ["fixture" "phase" "entries" "msgs" "raw-bytes" "bytes" "ovh%" "flag" "resp-bytes" "ms"
+           "saved vs cold-changed"]
+          (for [r rows
+                phase [:cold :resync :cold-changed]
+                :let [x (get r phase)]]
+            [(:fixture r) (name phase) (fmt-int (:entries x)) (fmt-int (:msgs x))
+             (fmt-int (:raw-bytes x)) (fmt-int (:bytes x)) (fmt-ovh (:overhead-pct x))
+             (perf/overhead-flag (:overhead-pct x))
+             (fmt-int (:resp-bytes x)) (fmt-ms (:ms x))
+             (if (= phase :resync) (fmt-pct (:saved-pct r)) "")])
+          2)
+   "\n" legend))
 
 ;; -----------------------------------------------------------------------------
 ;; Host facts, files

@@ -17,6 +17,9 @@
 (deftest fixtures-are-deterministic
   (run-check "fixtures-are-deterministic"))
 
+(deftest overhead-is-measured-against-the-raw-payload
+  (run-check "overhead-is-measured-against-the-raw-payload"))
+
 (deftest storage-measures-every-fixture-on-every-backend
   (run-check "storage-measures-every-fixture-on-every-backend"))
 
