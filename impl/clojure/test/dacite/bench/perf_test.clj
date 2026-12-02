@@ -1,0 +1,37 @@
+(ns dacite.bench.perf-test
+  "The storage and wire baselines at trivial sizes (the JVM side).
+
+   The bodies are `dacite.bench.perf-checks`; nbb runs the same checks (`npm
+   run examples:test`). One deftest each."
+  (:require [clojure.test :refer [deftest is]]
+            [dacite.store.check :as check]
+            [dacite.bench.perf-checks :as checks]))
+
+(defn- run-check
+  "Run the check called `name`: no problems, and quick."
+  [name]
+  (let [{:keys [ms problems]} (check/run-one checks/checks {} name)]
+    (is (empty? problems) (pr-str problems))
+    (is (<= ms check/max-ms) (str name " took " ms " ms"))))
+
+(deftest fixtures-are-deterministic
+  (run-check "fixtures-are-deterministic"))
+
+(deftest overhead-is-measured-against-the-raw-payload
+  (run-check "overhead-is-measured-against-the-raw-payload"))
+
+(deftest storage-measures-every-fixture-on-every-backend
+  (run-check "storage-measures-every-fixture-on-every-backend"))
+
+(deftest wire-resync-moves-less-than-a-cold-read
+  (run-check "wire-resync-moves-less-than-a-cold-read"))
+
+(deftest tables-are-aligned-and-the-run-is-saved
+  (run-check "tables-are-aligned-and-the-run-is-saved"))
+
+(deftest every-check-has-a-deftest
+  (is (= (set (keys checks/checks))
+         (disj (set (map #(-> % meta :name str)
+                         (filter #(-> % meta :test) (vals (ns-interns 'dacite.bench.perf-test)))))
+               "every-check-has-a-deftest"))
+      "bench/perf_checks.cljc and this file list the same tests"))

@@ -5,7 +5,8 @@
 
    Each entry of `suites` is a shared check namespace; the JVM runs the same
    checks from `dacite.examples.<label>-test`."
-  (:require [dacite.examples.browser-uri-checks :as browser-uri-checks]
+  (:require [dacite.bench.perf-checks :as perf-checks]
+            [dacite.examples.browser-uri-checks :as browser-uri-checks]
             [dacite.examples.config-checks :as config-checks]
             [dacite.examples.event-log-checks :as event-log-checks]
             [dacite.examples.explorer-checks :as explorer-checks]
@@ -32,7 +33,8 @@
    ["library" library-checks/checks]
    ["sync" sync-checks/checks]
    ["event-log" event-log-checks/checks event-log-checks/slow-ms]
-   ["explorer" explorer-checks/checks explorer-checks/slow-ms]])
+   ["explorer" explorer-checks/checks explorer-checks/slow-ms]
+   ["perf-baseline" perf-checks/checks]])
 
 (def ^:private gallery-seed-ms
   "nbb ceiling for building the shared explorer gallery (about 1 s)."

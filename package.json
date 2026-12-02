@@ -41,6 +41,8 @@
     "mem:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.store.mem-cljs-test",
     "lru:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.store.lru-cljs-test",
     "lmdb:bench": "nbb -m dacite.examples.lmdb-bench",
+    "bench:storage": "nbb -m dacite.bench.perf-run storage",
+    "bench:wire": "nbb -m dacite.bench.perf-run wire",
     "idb:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.store.idb-test",
     "reveal:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.reveal-cljs-test",
     "peer:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.peer.peer-cljs-test",

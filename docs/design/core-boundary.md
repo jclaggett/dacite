@@ -11,7 +11,7 @@ core is allowed to call) is [portable-core.md](portable-core.md). This
 document is the **inventory**: every namespace on the Clojure source path,
 labeled `core`, `host`, or `server-only`.
 
-Counted here: **88 namespaces** (7 `core`, 81 `host`, 0 `server-only`) under
+Counted here: **90 namespaces** (7 `core`, 83 `host`, 0 `server-only`) under
 `impl/clojure/src` and `impl/clojure/dev`. `impl/clojure/test` is not
 inventoried; tests may require any class. (`impl/clojure/archive` was
 removed in the HTTP removal slice 3.) M5.1 added the browser peer (`dacite.peer.transport.browser`,
@@ -173,6 +173,8 @@ above, so it is `host` until those dependencies are `core`.
 |-----------|-------|------|-----------|
 | `bench-cp` | `host` | `impl/clojure/dev/bench_cp.clj` | JVM code-point microbench (`System/nanoTime`). |
 | `dacite.bench.library-storage` | `host` | `impl/clojure/src/dacite/bench/library_storage.clj` | JVM file and LMDB size bench, including `lmdbjava`. |
+| `dacite.bench.perf` | `host` | `impl/clojure/src/dacite/bench/perf.cljc` | Storage and wire baselines: fixtures, backends (`dacite.store.file`, `dacite.store.jvm` LMDB, `dacite.store.nbb`, `dacite.store.nbb.lmdb`), temp directories and files, `System/nanoTime` and `js/performance.now`. |
+| `dacite.bench.perf-run` | `host` | `impl/clojure/src/dacite/bench/perf_run.cljc` | Runs the baselines: tables, the saved EDN file, `git` run as a subprocess, host facts (`os`, `java.net`). |
 | `dacite.bench.todo-bw` | `host` | `impl/clojure/src/dacite/bench/todo_bw.clj` | JVM pack-budget encode sweep (`clojure.pprint`, `System/exit`). |
 | `dacite.cli.peer` | `host` | `impl/clojure/src/dacite/cli/peer.cljs` | The nbb peer `npx dacite` runs (`bin/dacite.mjs`): WebRTC answerer in the launch room, over the store `dacite.cli.store` opens (or in memory). |
 | `dacite.cli.run` | `host` | `impl/clojure/src/dacite/cli/run.cljs` | The run file and port reuse for `npx dacite`: `<data dir>/run/<port>.json` (Node `fs`), the 0700 data dir, and what a second launch on a taken port prints. |

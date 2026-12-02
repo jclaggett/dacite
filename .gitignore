@@ -35,3 +35,6 @@ examples/web/peer/js/
 examples/web/browser/js/
 .shadow-cljs/
 impl/clojure/.shadow-cljs/
+
+# perf baselines: saved by `npm run bench:storage` / `bench:wire` (docs/design/perf-baseline.md)
+/bench-results/
