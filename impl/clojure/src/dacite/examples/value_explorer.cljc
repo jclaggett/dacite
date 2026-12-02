@@ -172,6 +172,12 @@
                                          shown)))]
       {:rows rows :more (max 0 (- (v/native-count x) (count rows)))})))
 
+(defn more-text
+  "The overflow row under a capped collection (`\"… 5 more\"`), or nil
+   when nothing is hidden."
+  [n]
+  (when (pos? n) (str "… " n " more")))
+
 ;; -----------------------------------------------------------------------------
 ;; Explorer state
 
@@ -179,6 +185,31 @@
   "The explorer at the original root, nothing selected yet."
   []
   {:root [] :selected nil})
+
+(defn next-gen
+  "Bump `:explorer-gen` in a UI/session map. A new Fetch or a cleared
+   explorer uses this so an in-flight copy can tell it is stale."
+  [state]
+  (update state :explorer-gen (fnil inc 0)))
+
+(defn current-gen
+  "The current explorer generation, or 0 when none has been bumped."
+  [state]
+  (:explorer-gen state 0))
+
+(defn stale-gen?
+  "True when `gen` is not the state's current explorer generation: a later
+   Fetch or clear has started."
+  [state gen]
+  (not= gen (current-gen state)))
+
+(defn commit-explorer
+  "If `gen` is still current, assoc the wrapped `root` and a fresh explorer
+   state; otherwise return `state` unchanged, so a stale copy is ignored."
+  [state gen root]
+  (if (stale-gen? state gen)
+    state
+    (assoc state :xroot root :xstate (init))))
 
 (defn reroot
   "Make `path` the explorer's root; it is also the selection."

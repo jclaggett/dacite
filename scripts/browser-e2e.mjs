@@ -458,7 +458,7 @@ async function main() {
       u.includes(hexA) || u.includes(hexB) || u.includes(hexC) || u.includes(absent) ||
       u.includes('urn:dacite') || u.includes('/node/'));
     if (leaked.length) problems.push('fragment requested over HTTP: ' + leaked.join(' | '));
-    if (page.url().includes(hexA) || page.url().includes(hexB) || page.url().includes(absent)) {
+    if (page.url().includes(hexA) || page.url().includes(hexB) || page.url().includes(hexC) || page.url().includes(absent)) {
       problems.push('page URL carries a hash: ' + page.url());
     }
     if (problems.length) throw new Error(problems.join('\n'));
