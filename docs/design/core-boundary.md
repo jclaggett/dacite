@@ -11,7 +11,7 @@ core is allowed to call) is [portable-core.md](portable-core.md). This
 document is the **inventory**: every namespace on the Clojure source path,
 labeled `core`, `host`, or `server-only`.
 
-Counted here: **87 namespaces** (7 `core`, 80 `host`, 0 `server-only`) under
+Counted here: **88 namespaces** (7 `core`, 81 `host`, 0 `server-only`) under
 `impl/clojure/src` and `impl/clojure/dev`. `impl/clojure/test` is not
 inventoried; tests may require any class. (`impl/clojure/archive` was
 removed in the HTTP removal slice 3.) M5.1 added the browser peer (`dacite.peer.transport.browser`,
@@ -116,6 +116,7 @@ These files are shared source, and they still branch on the host. They are
 | `dacite.examples.library` | `host` | `impl/clojure/src/dacite/examples/library.cljc` | Library example. `clojure.java.io`, Node `Buffer`, and a `:clj` require of `dacite.store.chunk`. |
 | `dacite.examples.notes` | `host` | `impl/clojure/src/dacite/examples/notes.cljc` | Notes example. `Long/parseLong` and `js/parseInt`. |
 | `dacite.examples.sync` | `host` | `impl/clojure/src/dacite/examples/sync.cljc` | Sync example. `clojure.java.io` on the JVM and Node `fs` on ClojureScript. |
+| `dacite.examples.value-explorer` | `host` | `impl/clojure/src/dacite/examples/value_explorer.cljc` | Value Browser explorer layout: nameified labels, paths of value and key steps, reroot and the nav bar, and the detail pane's key/value split. Pure over wrapped values; requires `dacite.examples.value-view` (host). |
 | `dacite.examples.value-view` | `host` | `impl/clojure/src/dacite/examples/value_view.cljc` | Value Browser rendering (M6.5): an entry's summary, labelled children, text from its pages, EDN, and hex dump. Pure; the hex digits and wide integers branch on the host. |
 | `dacite.hash` | `host` | `impl/clojure/src/dacite/hash.cljc` | Fuse algebra on `dacite.host`, plus `Integer/parseInt` and `js/parseInt`, and it requires `dacite.cache`. |
 | `dacite.host` | `host` | `impl/clojure/src/dacite/host.cljc` | The portability contract: words, bytes, UTF-8, and scalar codecs via Java and JS. The one host namespace `core` may require. |

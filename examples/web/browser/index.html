@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>Dacite value browser</title>
   <style>
-    body { font: 16px/1.45 system-ui, sans-serif; margin: 2rem; max-width: 46rem; color: #1c1c1c; }
+    body { font: 16px/1.45 system-ui, sans-serif; margin: 2rem; max-width: 64rem; color: #1c1c1c; }
     h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
     h2 { font-size: 1.05rem; margin: 1.4rem 0 0.3rem; }
     p { margin: 0.4rem 0; }
@@ -26,6 +26,22 @@
     li.leaf .label { margin-right: 0.4rem; }
     pre { font: 13px/1.35 ui-monospace, monospace; background: #f4f4f4; padding: 0.5rem; overflow-x: auto; white-space: pre; }
     pre#raw-edn { white-space: pre-wrap; word-break: break-all; }
+    #navbar { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem; padding: 0.4rem 0.5rem; background: #f4f4f4; border-radius: 4px; }
+    #navbar button.seg { margin: 0; font: 14px ui-monospace, monospace; padding: 0.05rem 0.35rem; }
+    #navbar button.seg[data-key="true"] { color: #8a3a00; }
+    #navbar button.seg[aria-current="true"] { font-weight: 700; }
+    #navbar .sep { color: #888; }
+    .panes { display: grid; grid-template-columns: minmax(14rem, 1fr) 2fr; gap: 1rem; margin-top: 0.6rem; }
+    .pane { border: 1px solid #ddd; border-radius: 4px; padding: 0.5rem; min-width: 0; }
+    .pane h3 { font-size: 0.95rem; margin: 0 0 0.3rem; }
+    li.xrow > button, li.xrow > span { margin: 0 0.35rem 0 0; vertical-align: baseline; }
+    li.xrow > button { font: 14px ui-monospace, monospace; padding: 0 0.3rem; }
+    li.xrow.selected > button.name { outline: 2px solid #3a6ea5; }
+    ul.rows { list-style: none; margin: 0.3rem 0 0; padding: 0; }
+    ul.rows li { margin: 0.15rem 0; }
+    ul.rows button.sub { margin: 0 0.4rem 0 0; font: 14px ui-monospace, monospace; padding: 0 0.3rem; }
+    #detail-key:not([hidden]) { border-bottom: 1px solid #ddd; padding-bottom: 0.5rem; margin-bottom: 0.5rem; }
+    .pane pre.text { white-space: pre-wrap; word-break: break-all; }
   </style>
 </head>
 <body>
@@ -69,6 +85,24 @@
     <p>verified <span id="verified">—</span></p>
     <p id="status">loading…</p>
 
+    <h2>Browse</h2>
+    <p><button type="button" id="layout-toggle" data-layout="explorer">Show storage layout</button></p>
+    <div id="explorer-view">
+      <p id="explorer-status" data-code=""></p>
+      <nav id="navbar" aria-label="path from the root"></nav>
+      <div class="panes">
+        <section class="pane" id="explorer-pane">
+          <h3>Explorer</h3>
+          <ul id="explorer" class="tree"></ul>
+        </section>
+        <section class="pane" id="detail-pane">
+          <div id="detail-key" hidden></div>
+          <div id="detail-value"></div>
+        </section>
+      </div>
+    </div>
+
+    <div id="storage-view" hidden>
     <h2>Tree</h2>
     <p class="muted">One row per stored entry. ▸ opens its children one hash at a time; a hash this page does not hold yet is one more <code>get</code> from the same peer. Click a row's name to show it below.</p>
     <p id="tree-status" data-code=""></p>
@@ -78,6 +112,7 @@
     <p>entry <span id="raw-hash" class="hex"></span> <span id="raw-type" class="type"></span>, <span id="raw-size"></span> bytes</p>
     <pre id="raw-edn"></pre>
     <pre id="raw-hex"></pre>
+    </div>
   </main>
   <script src="/app/browser/js/main.js"></script>
 </body>
