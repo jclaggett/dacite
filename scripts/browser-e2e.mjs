@@ -128,6 +128,40 @@ async function checkTree(page, eq, hex, entries) {
   eq('root-double-click-open', await rootRow.evaluate((el) => el.getAttribute('data-state')), 'open');
   eq('root-double-click-kids', await rootRow.evaluate((el) => el.querySelectorAll(':scope > ul.kids > li').length), 1);
 
+  // Fail the first open of the root's child (the next <li> throws), then
+  // restore and retry: the empty list is hidden, the toggle is ▸, and a
+  // successful retry shows the children, ▾, a visible list, and a cleared
+  // #tree-status.
+  const childRow = await rootRow.evaluateHandle((el) => el.querySelector(':scope > ul.kids > li.node'));
+  await page.evaluate(() => {
+    const make = document.createElement.bind(document);
+    let thrown = false;
+    document.createElement = (tag, ...rest) => {
+      if (!thrown && String(tag).toLowerCase() === 'li') {
+        thrown = true;
+        throw new Error('e2e: first open fails');
+      }
+      return make(tag, ...rest);
+    };
+    window.__restoreCreateElement = () => { document.createElement = make; };
+  });
+  await childRow.evaluate((li) => li.querySelector(':scope > button.toggle').click());
+  await page.waitForFunction((el) => el.getAttribute('data-state') === 'failed', childRow, { timeout: 10000 });
+  eq('failed-open-toggle', await childRow.evaluate((el) => el.querySelector(':scope > button.toggle').textContent), '▸');
+  eq('failed-open-kids-hidden', await childRow.evaluate((el) => !!el.querySelector(':scope > ul.kids').hidden), true);
+  eq('failed-open-kids-empty', await childRow.evaluate((el) => el.querySelectorAll(':scope > ul.kids > li').length), 0);
+  eq('failed-open-tree-status', (await page.locator('#tree-status').innerText()).trim(), 'tree failed: e2e: first open fails');
+  eq('failed-open-tree-code', await page.locator('#tree-status').getAttribute('data-code'), 'failed');
+  await page.evaluate(() => window.__restoreCreateElement());
+  await childRow.evaluate((li) => li.querySelector(':scope > button.toggle').click());
+  await page.waitForFunction((el) => el.getAttribute('data-state') !== 'loading', childRow, { timeout: 10000 });
+  eq('retry-open-state', await childRow.evaluate((el) => el.getAttribute('data-state')), 'open');
+  eq('retry-open-toggle', await childRow.evaluate((el) => el.querySelector(':scope > button.toggle').textContent), '▾');
+  eq('retry-open-kids-visible', await childRow.evaluate((el) => !!el.querySelector(':scope > ul.kids').hidden), false);
+  eq('retry-open-kids', await childRow.evaluate((el) => el.querySelectorAll(':scope > ul.kids > li').length > 0), true);
+  eq('retry-tree-status-text', (await page.locator('#tree-status').innerText()).trim(), '');
+  eq('retry-tree-status-code', await page.locator('#tree-status').getAttribute('data-code'), 'shown');
+
   // Open every closed row, one at a time, until none is left.
   for (let i = 0; i < 200; i += 1) {
     const closed = page.locator('li.node[data-state="closed"] > button.toggle:not([disabled])');

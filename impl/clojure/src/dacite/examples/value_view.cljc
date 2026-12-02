@@ -90,6 +90,16 @@
       (string? data) (pr-str data)
       :else (str data))))
 
+(defn- unsigned-edn-value
+  "A run or repeat's values as EDN data: a u64 (or each u64 in a run) is
+   tagged `#dacite/u64 \"<unsigned decimal>\"` on every host, so a JVM
+   word at or above 2^63 never prints signed. Other types stay as they are."
+  [of x]
+  (if (= "u64" (str of))
+    (let [tag (fn [w] (tagged-literal 'dacite/u64 (scalar-text "u64" w)))]
+      (if (sequential? x) (mapv tag x) (tag x)))
+    x))
+
 (defn- literal-text
   "Printed form of one page literal, `{:type t :body b}`."
   [{:keys [type body]}]
@@ -98,9 +108,9 @@
       (and (= t "run") (= "char" (str (:of body))))
       (str "chars " (pr-str (str (:values body))))
       (= t "run")
-      (str "run of " (:of body) " " (wire/write-edn (:values body)))
+      (str "run of " (:of body) " " (wire/write-edn (unsigned-edn-value (:of body) (:values body))))
       (= t "repeat")
-      (str (:n body) " × " (:of body) " " (wire/write-edn (:value body)))
+      (str (:n body) " × " (:of body) " " (wire/write-edn (unsigned-edn-value (:of body) (:value body))))
       (contains? lit/scalar-types t) (str t " " (scalar-text t body))
       :else
       (str t " " (wire/write-edn body)))))
