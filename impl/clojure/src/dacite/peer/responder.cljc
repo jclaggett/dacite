@@ -70,8 +70,9 @@
    `get` carries no have-list. So a first `get` is literals wherever one fits, and
    a `get` after a change keeps node items on the path whose children the peer
    holds (they are cheaper than a literal that repeats them), and sends a
-   literal for a subtree that is all new. A literal records every node it
-   realizes, so later `get`s skip them as well. A peer holding more than the
+   literal for a subtree that is all new. A literal records the nodes the
+   peer's own rebuild of it stores (`:realized` of the item, not the sender's
+   reachable set: the shapes can differ), so later `get`s skip those as well. A peer holding more than the
    record says (from another peer) gets some of it again, which it stores
    as a no-op.
 

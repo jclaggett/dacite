@@ -281,8 +281,8 @@ Why 4096:
 
 **What the receiver holds.** There is no have-list in `get`. The responder uses
 its per-session record of hashes it has sent (C19-C23): a hash is recorded when
-the frame that finishes its item is written, and a literal records every node it
-realizes. `ack` only refreshes that record and is a hint (C23). A receiver that
+the frame that finishes its item is written, and a literal records the nodes the
+receiver's own rebuild of it stores (see "What a literal credits" below). `ack` only refreshes that record and is a hint (C23). A receiver that
 got parts from another peer is not known to hold them: the responder re-sends
 them (a literal or node items), and the receiver stores the duplicates as no-ops.
 A have-list or filter in `get` is a protocol change and is not part of this.
@@ -375,3 +375,68 @@ Reading it:
 * The CPU cost left is the literal for values under the cap. A responder could
   keep a built literal per root and not build it again for the next peer; not
   done.
+
+### What a literal credits (held-set fix)
+
+The first version recorded, for a literal, everything the *sender's* store reaches
+under it. The receiver rebuilds a literal from its body, and a hash does not depend
+on the shape of a tree: a string the sender stores as an entry of its own can be
+inline in the receiver's rebuild, and a store keeps the entry of the last build
+that wrote a hash, so a value built before a later edit can have another shape
+than the rebuild gives it. The responder then credited the receiver with nodes it
+never stored, and a later `get` in the session skipped them: `done?` was true with
+dangling entries (6 of 90 seeded sessions of 40 to 2,000-line vectors with the cap
+off; the 4096 cap hid it by default, because the literals that differ in shape are
+the big ones).
+
+Now the literal's item carries `:realized`, the hash keys the receiver's rebuild
+stores (`pack/literal-realization`, the same materialization that checks the
+round trip, so no extra work), and that is all `encode-value` reports in `:covers`.
+The receiver rebuilds each literal once for both the check and the entries it
+stores. `done?` is also no longer the root alone: a stream is done when the root is
+stored and its children and theirs are (for a collection header, its tree root and
+that root's pages); a peer that sends the root and not the tree is not asked
+again for it.
+
+Wire benchmark, full scale, before this fix (main, 4185a8d) and after. Bytes,
+stored bytes, overhead and flags are identical, and so are the storage benchmark's
+entries, bytes and disk bytes; `ms` is one run each and moves with noise (nbb
+large-vector cold read 508 to 313 ms, JVM 98 to 86):
+
+JVM:
+| fixture | phase | bytes | stored B | ovh% | flag | ms before | ms after |
+|---|---|---:|---:|---:|:-:|---:|---:|
+| small-map | cold | 545 | 7,586 | 158.3% | ! | 12.94 | 19.59 |
+| small-map | resync | 548 | 978 | 5,989% | ! | 11.37 | 16.79 |
+| small-map | cold-changed | 548 | 7,789 | 154.9% | ! | 12.64 | 17.57 |
+| deep-nested-map | cold | 3,591 | 76,281 | 57.7% | - | 89.67 | 83.59 |
+| deep-nested-map | resync | 3,600 | 32,914 | 21,076% | ! | 68.57 | 69.93 |
+| deep-nested-map | cold-changed | 3,600 | 76,290 | 57.5% | - | 70.07 | 75.23 |
+| large-vector | cold | 17,509 | 17,851 | -16.6% | ok | 98.0 | 86.29 |
+| large-vector | resync | 6,698 | 6,416 | 334,800% | ! | 24.54 | 24.2 |
+| large-vector | cold-changed | 17,509 | 17,851 | -16.5% | ok | 143.21 | 82.83 |
+| large-blob | cold | 70,010 | 69,248 | 6.8% | ok | 112.09 | 121.42 |
+| large-blob | resync | 7,138 | 6,714 | 713,700% | ! | 14.29 | 13.87 |
+| large-blob | cold-changed | 70,010 | 69,248 | 6.8% | ok | 113.54 | 147.35 |
+| repeated-subvalues | cold | 22,352 | 27,744 | -23.7% | ok | 28.21 | 31.4 |
+| repeated-subvalues | resync | 3,735 | 3,828 | 26,579% | ! | 9.47 | 11.52 |
+| repeated-subvalues | cold-changed | 22,443 | 28,278 | -23.4% | ok | 27.6 | 29.58 |
+
+NBB:
+| fixture | phase | bytes | stored B | ovh% | flag | ms before | ms after |
+|---|---|---:|---:|---:|:-:|---:|---:|
+| small-map | cold | 545 | 7,586 | 158.3% | ! | 139.25 | 135.7 |
+| small-map | resync | 548 | 978 | 5,989% | ! | 142.02 | 146.25 |
+| small-map | cold-changed | 548 | 7,789 | 154.9% | ! | 144.43 | 142.93 |
+| deep-nested-map | cold | 3,591 | 76,281 | 57.7% | - | 973.21 | 885.34 |
+| deep-nested-map | resync | 3,600 | 32,914 | 21,076% | ! | 941.9 | 887.46 |
+| deep-nested-map | cold-changed | 3,600 | 76,290 | 57.5% | - | 952.9 | 875.42 |
+| large-vector | cold | 17,509 | 17,851 | -16.6% | ok | 508.34 | 312.83 |
+| large-vector | resync | 6,698 | 6,416 | 334,800% | ! | 152.78 | 110.73 |
+| large-vector | cold-changed | 17,509 | 17,851 | -16.5% | ok | 387.49 | 317.49 |
+| large-blob | cold | 70,010 | 69,248 | 6.8% | ok | 282.44 | 270.34 |
+| large-blob | resync | 7,138 | 6,714 | 713,700% | ! | 89.37 | 70.73 |
+| large-blob | cold-changed | 70,010 | 69,248 | 6.8% | ok | 300.32 | 268.73 |
+| repeated-subvalues | cold | 22,352 | 27,744 | -23.7% | ok | 376.69 | 421.28 |
+| repeated-subvalues | resync | 3,735 | 3,828 | 26,579% | ! | 178.8 | 177.13 |
+| repeated-subvalues | cold-changed | 22,443 | 28,278 | -23.4% | ok | 386.72 | 362.85 |

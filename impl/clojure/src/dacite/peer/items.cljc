@@ -114,7 +114,8 @@
    Returns {:items [bytes] :encs [:node|:literal] :hashes [hash]
             :covers [#{hex-key}] :oversized [{:hash :len}]}. `:covers` is, per
    item, the hex keys the receiver holds once the item is stored: the node
-   itself, or every node a literal realizes. Code that sends the items (the M1.2
+   itself, or every node the receiver's rebuild of a literal stores (which can
+   be fewer than the sender's reachable set: the shapes can differ). Code that sends the items (the M1.2
    session) MUST look at `:oversized`: with the default it is the only
    sign that a node item will not fit a peer's smallest frame."
   ([st root] (encode-value st root {}))
@@ -149,7 +150,10 @@
                           (bin/encode-item {:enc :literal :hash h
                                             :literal {:type (:type item) :body (:body item)}}))]
                 (if lit
-                  (let [reach (gc/mark-reachable st h)]
+                  ;; what the receiver holds after the literal is what its own
+                  ;; rebuild stores (`:realized`), not the sender's reachable
+                  ;; set: the two can differ in shape
+                  (let [reach (or (:realized item) #{(gc/hash-key h)})]
                     {:covered (into covered reach)
                      :picks (conj picks {:hash h :enc :literal :bytes lit :covers reach})})
                   {:covered (conj covered (gc/hash-key h))
