@@ -100,6 +100,7 @@
             [dacite.rooted.gc :as gc]
             [dacite.store :as store]
             [dacite.store.chain :as chain]
+            [dacite.value.types :as types]
             [dacite.wire.binary :as bin]))
 
 (def default-r-max
@@ -216,6 +217,33 @@
                       (vals (:sessions @(:state c))))
                 (do (swap! (:state c) update :rechecks (fnil inc 0))
                     (verify/checked? (:store c) h))))))))
+
+(declare reaches?)
+
+(defn- all-reach? [c hs depth]
+  (if (empty? hs)
+    true
+    (chain/then (reaches? c (first hs) depth)
+                (fn [ok] (if ok (all-reach? c (rest hs) depth) false)))))
+
+(defn- reaches?
+  "True when `h` is stored and, down `depth` levels, so are its children. A step."
+  [c h depth]
+  (chain/then
+   (chain/store-op #(store/s-get (:store c) h) h)
+   (fn [entry]
+     (cond (nil? entry) false
+           (<= depth 0) true
+           :else (all-reach? c (types/child-hashes entry) (dec depth))))))
+
+(defn- have-whole?
+  "`have?` and the root's tree is there: its children, and theirs (for a
+   collection header its root and that root's pages), are stored. A verified
+   root does not say its children arrived: a responder that thought the peer had
+   a node (C19) skips it, and `done?` must not trust the root alone. A step."
+  [c h]
+  (chain/then (have? c h)
+              (fn [had] (if had (reaches? c h 2) false))))
 
 (defn failed
   "The hashes that failed locally because the store failed (see the namespace
@@ -370,7 +398,7 @@
         (fn []
           (let [hk (gc/hash-key h) state (:state c)]
             (chain/then
-             (have? c h)
+             (have-whole? c h)
              (fn [had]
                (cond
                  had (do (swap! state update :done conj hk) :done)
@@ -515,7 +543,8 @@
 (defn- finish-stream!
   "The stream ended (FIN). Its headers are checked (`finish!`) or, when the
    stream was PARTIAL, dropped. The hash that was asked for is done when it is
-   verified in the store; otherwise this peer did not serve it. A step."
+   verified in the store and its tree is whole (`have-whole?`); otherwise this peer
+   did not serve it. A step."
   [c peer-id sid partial?]
   (let [{:keys [state]} c
         {:keys [hash rx served?]} (get-in @state [:sessions peer-id :streams sid])
@@ -526,15 +555,22 @@
        (chain/then
         (have? c hash)
         (fn [had]
-          (swap! state (fn [s]
-                         (-> s
-                             (update-in [:sessions peer-id :table] frame/close-stream sid)
-                             (update-in [:sessions peer-id :streams] dissoc sid))))
-          (when had (send-acks! c peer-id hash))
-          (cond
-            had (swap! state (fn [s] (-> s (update :done conj hk) (update :wanted dissoc hk))))
-            served? (retry! c hk)
-            :else (reask! c peer-id [hk]))))))))
+          (chain/then
+           (if had (reaches? c hash 2) false)
+           (fn [whole]
+             (swap! state (fn [s]
+                            (-> s
+                                (update-in [:sessions peer-id :table] frame/close-stream sid)
+                                (update-in [:sessions peer-id :streams] dissoc sid))))
+             (when whole (send-acks! c peer-id hash))
+             (cond
+               whole (swap! state (fn [s] (-> s (update :done conj hk) (update :wanted dissoc hk))))
+               ;; the root is stored but its tree is not whole: this peer did not
+               ;; serve it, whatever it sent (not retried here: a peer that
+               ;; always sends the root only would be asked for ever)
+               had (reask! c peer-id [hk])
+               served? (retry! c hk)
+               :else (reask! c peer-id [hk]))))))))))
 
 (defn- fail-locally!
   "The store failed (`e` is `:store-failed`) on a stream of `peer-id`'s session.

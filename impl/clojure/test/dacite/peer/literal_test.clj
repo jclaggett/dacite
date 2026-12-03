@@ -44,6 +44,12 @@
 (deftest the-responder-cap-option-flips-the-behavior
   (run-check "the-responder-cap-option-flips-the-behavior"))
 
+(deftest a-literal-is-credited-only-with-what-the-receiver-stores
+  (run-check "a-literal-is-credited-only-with-what-the-receiver-stores"))
+
+(deftest done-needs-the-roots-tree
+  (run-check "done-needs-the-roots-tree"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

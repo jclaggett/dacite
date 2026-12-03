@@ -171,6 +171,24 @@
                           {:hash hash}))
                   (conj checks :entry-measure)))))))
 
+(defn- realize-literal!
+  "Check a literal item and return the [hash entry] of every node its rebuild
+   stores. Rebuilds it once in a scratch store: a literal with a ref, one that
+   does not realize, and one that fuses to another hash than the item claims
+   are refused (`:bad-item`, `:bad-entry`, `:bad-hash`). Checking and storing
+   share this one rebuild (`accept-item!`)."
+  [{:keys [hash literal]}]
+  (when (has-ref? (:body literal))
+    (bad! :bad-item "a literal in an item stream holds no ref" {:hash hash}))
+  (let [{:keys [root entries]}
+        (try (pack/literal-realization (:type literal) (:body literal))
+             (catch #?(:clj Throwable :cljs :default) e
+               (bad! :bad-entry (str "literal does not realize: " (ex-message e))
+                     {:hash hash})))]
+    (when-not (= root hash)
+      (bad! :bad-hash "literal does not hash to its claimed hash" {:hash hash}))
+    entries))
+
 (defn- verify-item*!
   "Check one decoded wire-v1 item (`bin/decode-item`) from its own bytes.
 
@@ -195,19 +213,10 @@
    Not checked here: that a page's measure follows from its children
    (`ft/deep`, `hamt/bitmap`, a page with a ref). Those bytes hold the
    children's hashes, not their measures. See the spec, §3.3."
-  [st {:keys [enc hash entry literal]}]
+  [st {:keys [enc hash entry] :as item}]
   (case enc
     :literal
-    (do
-      (when (has-ref? (:body literal))
-        (bad! :bad-item "a literal in an item stream holds no ref" {:hash hash}))
-      (let [got (try (pack/materialize-literal! (store/mem-store) (:type literal) (:body literal))
-                     (catch #?(:clj Throwable :cljs :default) e
-                       (bad! :bad-entry (str "literal does not realize: " (ex-message e))
-                             {:hash hash})))]
-        (when-not (= got hash)
-          (bad! :bad-hash "literal does not hash to its claimed hash" {:hash hash}))
-        #{:hash :literal}))
+    (do (realize-literal! item) #{:hash :literal})
 
     :node
     (verify-node! st hash entry)))
@@ -350,18 +359,13 @@
                                               failures))))
                      (resolve-pending! rx)))))))
 
-(defn- literal-nodes
-  "[hash entry] of every node a literal realizes. `materialize-literal!`
-   already wrote them; this returns those writes and does not scan a store."
-  [{:keys [type body]}]
-  (pack/literal-entries type body))
-
 (defn- store-item!
-  "Put what a verified item holds in the store. A step."
-  [st {:keys [enc hash entry literal]}]
+  "Put what a verified item holds in the store: a node, or `entries`, every
+   node a literal's rebuild stores. A step."
+  [st {:keys [enc hash entry]} entries]
   (case enc
     :node (put! st hash entry)
-    :literal (chain/each (literal-nodes literal) (fn [[h v]] (put! st h v)))))
+    :literal (chain/each entries (fn [[h v]] (put! st h v)))))
 
 (defn accept-item!
   "Verify one decoded item, then store it. Throws and stores nothing when
@@ -383,10 +387,14 @@
    caller waits for the step. Nothing unverified is ever put."
   [{:keys [store pending] :as rx} {:keys [hash entry] :as item}]
   (chain/then
-   (chain/with-reads store #(verify-item! % item))
-   (fn [checks]
+   ;; a literal is rebuilt once: that rebuild is the check and the entries
+   (chain/with-reads store
+     #(if (= :literal (:enc item))
+        {:checks #{:hash :literal} :entries (realize-literal! item)}
+        {:checks (verify-item! % item)}))
+   (fn [{:keys [checks entries]}]
      (chain/then
-      (store-item! store item)
+      (store-item! store item entries)
       (fn [_]
         (when (contains? checks :pending)
           (swap! pending update (gc/hash-key (:root (types/entry-data entry)))

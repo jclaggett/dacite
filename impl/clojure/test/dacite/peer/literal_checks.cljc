@@ -21,6 +21,7 @@
             [dacite.store :as store]
             [dacite.store.check :refer [is testing]]
             [dacite.value :as v]
+            [dacite.value.types :as types]
             [dacite.wire.binary :as bin]))
 
 ;; -----------------------------------------------------------------------------
@@ -238,8 +239,8 @@
         n (transfer! (net src {}) root)
         record (get-in @(:state (:r n)) [:sessions "client" :record :set])]
     (is (= 1 (count (items-sent @(:frames n) 0))) "(one literal)")
-    (is (= (gc/mark-reachable src root) (set (filter (gc/mark-reachable src root) record)))
-        "the record holds every reachable hash")))
+    (is (= (gc/mark-reachable (:dst n) root) record)
+        "the record is the nodes the client stored: every one, and no other")))
 
 (defn- item-sizes [e] (mapv bin/byte-len (:items e)))
 
@@ -309,6 +310,139 @@
     (is (= (gc/mark-reachable (:dst (:n dflt)) root) (gc/mark-reachable (:dst (:n small)) root))
         "the same entries")))
 
+;; -----------------------------------------------------------------------------
+;; Mixed shapes: what a literal gives the receiver
+
+#?(:clj
+(do
+(defn- line [i] (str "line " i ": the quick brown fox jumps"))
+
+(defn- versions
+  "[store values]: a vector of `n` lines built in one go, then `k` edits, each
+   a `conj` run, an `assoc` or two, picked by `seed`; every version is built in
+   the one store. A hash does not depend on the shape of its tree, and a store
+   keeps the entry of the last build that wrote it, so a value built before a
+   later edit can have another shape in the sender's store than the receiver's
+   rebuild gives it."
+  [seed n k]
+  (let [rnd (java.util.Random. seed)
+        src (store/mem-store)
+        v1 (apply v/vector src (map line (range n)))]
+    [src (loop [acc [v1] cur v1 j 0]
+           (if (= j k)
+             acc
+             (let [nv (case (.nextInt rnd 3)
+                        0 (v/assoc cur (.nextInt rnd (count cur)) (str "chg" j))
+                        1 (reduce (fn [a i] (v/conj a (line (+ 1000 i)))) cur
+                                  (range (inc (.nextInt rnd 40))))
+                        2 (v/assoc (v/assoc cur 0 "first") (dec (count cur)) "last"))]
+               (recur (conj acc nv) nv (inc j)))))]))
+
+(defn- dangling
+  "Hex keys reachable from `root` in `st` with no entry stored."
+  [st root]
+  (loop [q [root] seen #{} missing #{}]
+    (if (empty? q)
+      missing
+      (let [x (peek q) q (pop q) k (gc/hash-key x)]
+        (if (contains? seen k)
+          (recur q seen missing)
+          (if-let [e (store/await (store/s-get st x))]
+            (recur (into q (types/child-hashes e)) (conj seen k) missing)
+            (recur q (conj seen k) (conj missing k))))))))
+
+(defn- session
+  "One session of `get`s of `roots` over `src` as the responder plans them
+   (`items/encode-value` with what the session has sent as `:held`, the cap off),
+   received by a real receiver: for each root, the hex keys the responder
+   credited the receiver with and the receiver does not store, and those under
+   the root that are not stored."
+  [src roots]
+  (loop [rx (items/receiver) held #{} rs roots out []]
+    (if (empty? rs)
+      out
+      (let [e (items/encode-value src (first rs) {:held held :max-literal-bytes nil})
+            rx (items/accept-items! rx (mapv #(first (bin/decode-item-stream %)) (:items e)))
+            credited (reduce into #{} (:covers e))
+            stored (:store rx)]
+        (recur rx (into held credited) (rest rs)
+               (conj out {:over (remove #(some? (store/await (store/s-get stored (gc/->hash %)))) credited)
+                          :dangling (dangling stored (first rs))}))))))
+
+(def ^:private shape-trials
+  "[seed n k]: values built in one store with edits after them (see `versions`).
+   On a responder that credits the receiver with the sender's reachable set,
+   these send a literal whose sender-side tree has nodes the receiver's rebuild
+   does not store (a string inline there), and a later `get` in the session
+   skips them."
+  [[2 90 4] [5 90 4]])
+)) ; JVM only: see `a-literal-is-credited-only-with-what-the-receiver-stores`
+
+(defn a-literal-is-credited-only-with-what-the-receiver-stores
+  "Seeded trials of a literal and then a follow-up `get` in one session, with
+   values whose trees have different shapes in the sender's store than the
+   receiver's rebuild (`versions`). The responder credits the receiver with what
+   the literal realizes there, never more: nothing credited is missing from the
+   receiver's store, and no value is left with an entry that is not stored under
+   it. A responder that credits the sender's reachable set fails the trials
+   that have a shape mismatch.
+
+   JVM only: the trials are 90-element vectors, which nbb hashes at
+   about 6 KB a second (a trial takes seconds). The cheap check that runs on both
+   is `a-literal-records-every-node-it-realizes`."
+  [_]
+  #?(:clj
+     (doseq [[seed n k] shape-trials
+             :let [[src vs] (versions seed n k)
+                   res (session src (mapv v/hash (drop 3 vs)))]]
+       (testing (str "seed " seed ", " n " lines, " k " edits")
+         (is (every? #(empty? (:over %)) res) "nothing credited is missing from the receiver")
+         (is (every? #(empty? (:dangling %)) res) "no entry is left dangling")))
+     :cljs nil))
+
+(defn- bare-client
+  "A client with an empty store and an open session named peer that nothing
+   answers: its messages are in `:out`. Feed it frames with `client/on-frame!`."
+  []
+  (let [out (atom [])
+        dst (store/mem-store)
+        c (client/client {:store dst :now (fn [] 0) :send! (fn [_ m] (swap! out conj m))})]
+    (client/open-session! c "peer")
+    (client/on-frame! c "peer" (msg/encode-message {:type :hello :stream 0 :value responder/default-hello}))
+    {:c c :out out :dst dst}))
+
+(defn- serve!
+  "`request!` `root` on `bare` and answer its `get` with the `items` (bytes) as
+   one stream."
+  [{:keys [c out]} root items]
+  (client/request! c root)
+  (let [sid (:stream (last (filter #(= :get (:type %)) @out)))]
+    (doseq [fr (frame/chunk-items sid items {:max-frame-bytes frame/max-frame})]
+      (client/on-frame! c "peer" fr))))
+
+(defn done-needs-the-roots-tree
+  "A root that is verified and stored is not done while the tree under it is not
+   there. A peer that sends a map's header and its tree root and none of what is
+   under it is not serving the map: the client is not done, and does not ask that
+   peer again. The same stream with every item is done. And a value that loses an
+   entry under its tree root is no longer done when it is asked for again."
+  [_]
+  (let [src (store/mem-store)
+        root (v/hash (cc/map-of src 12))
+        all (:items (items/encode-value src root {:literals? false}))
+        whole (bare-client)
+        partial (bare-client)]
+    (is (> (count all) 10) "(the map has many items)")
+    (serve! partial root (take 2 all))
+    (is (not (client/done? (:c partial) root)) "the header and its tree root alone are not done")
+    (is (= 1 (count (filter #(= :get (:type %)) @(:out partial)))) "and the peer is not asked again")
+    (serve! whole root all)
+    (is (client/done? (:c whole) root) "every item: done")
+    (let [page (first (types/child-hashes (store/await (store/s-get (:dst whole) root))))
+          child (first (types/child-hashes (store/await (store/s-get (:dst whole) page))))]
+      (store/await (store/s-delete (:dst whole) child))
+      (is (not= :done (client/request! (:c whole) root)) "a lost entry: not done on the next request"))))
+
 (def checks
   {"cold-fetch-sends-a-literal" cold-fetch-sends-a-literal
    "a-literal-with-the-wrong-hash-is-rejected" a-literal-with-the-wrong-hash-is-rejected
@@ -318,6 +452,9 @@
    "a-literal-records-every-node-it-realizes" a-literal-records-every-node-it-realizes
    "the-root-is-sent-even-when-the-peer-holds-all-of-it"
    the-root-is-sent-even-when-the-peer-holds-all-of-it
+   "a-literal-is-credited-only-with-what-the-receiver-stores"
+   a-literal-is-credited-only-with-what-the-receiver-stores
+   "done-needs-the-roots-tree" done-needs-the-roots-tree
    "a-value-over-the-cap-is-node-items-with-small-literals"
    a-value-over-the-cap-is-node-items-with-small-literals
    "a-value-under-the-cap-is-a-literal" a-value-under-the-cap-is-a-literal

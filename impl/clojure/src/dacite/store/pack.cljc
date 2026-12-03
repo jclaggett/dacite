@@ -607,14 +607,19 @@
     (reset! acc {:order [] :by {}})
     (store/completed this)))
 
-(defn literal-entries
-  "Every [hash entry] a receiver needs to hold the value of `type` and `body`:
-   the entries `materialize-literal!` writes that the value reaches, in the
-   order they were written.
+(defn literal-realization
+  "What a receiver realizes from a literal of `type` and `body`: {:root h
+   :entries [[hash entry]]}. `:entries` are the entries `materialize-literal!`
+   writes that the root reaches, in the order they were written; `:root` is the
+   hash the literal fuses to.
 
    Building a value writes the nodes of every step on the way (a vector built
    one element at a time leaves one spine per element); only what the final
-   root reaches is kept, so the receiver stores the value and no garbage."
+   root reaches is kept, so the receiver stores the value and no garbage. These
+   are the nodes the receiver holds after the literal, and they can differ in
+   shape from the sender's tree for the same hash (hashes do not depend on
+   shape: a string the sender stores as its own entry is inline here), so a
+   sender must not credit the receiver with its own reachable set."
   [type body]
   (let [acc (atom {:order [] :by {}})
         inner (store/mem-store)
@@ -622,7 +627,14 @@
         root (materialize-literal! st type body)
         live (gc/mark-reachable inner root)
         {:keys [order by]} @acc]
-    (into [] (comp (filter #(contains? live %)) (map by)) order)))
+    {:root root
+     :entries (into [] (comp (filter #(contains? live %)) (map by)) order)}))
+
+(defn literal-entries
+  "Every [hash entry] a receiver needs to hold the value of `type` and `body`
+   (`literal-realization`)."
+  [type body]
+  (:entries (literal-realization type body)))
 
 (defn- literal-round-trips?
   "True if materializing form yields exactly h."
@@ -732,9 +744,13 @@
             (cond
               (and max-literal (> (long (wire-item-size item)) (long max-literal)))
               (miss! :over-cap (wire-item-size item))
-              (not (literal-round-trips? h type body))
-              nil
-              :else item)))))))
+              :else
+              ;; one materialization checks the round trip and says what the
+              ;; receiver will hold (`:realized`, hex keys)
+              (when-let [{:keys [root entries]} (try (literal-realization type body)
+                                                     (catch #?(:clj Throwable :cljs :default) _ nil))]
+                (when (= h root)
+                  (assoc item :realized (into #{} (map (comp gc/hash-key first)) entries)))))))))))
 
 (defn encode-item
   "Layer 1: choose :literal or :node for store entry at h.
