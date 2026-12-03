@@ -19,6 +19,7 @@
             [dacite.peer.client-checks :as client-checks]
             [dacite.peer.conformance :as conf]
             [dacite.peer.flow-checks :as flow-checks]
+            [dacite.peer.literal-checks :as literal-checks]
             [dacite.peer.peer-v1-checks :as peer-v1-checks]
             [dacite.peer.verify :as verify]
             [dacite.reveal :as reveal]
@@ -92,7 +93,8 @@
   (let [v1 (mapv #(check/run-one peer-v1-checks/checks v1-env %)
                  (sort (keys peer-v1-checks/checks)))
         problems (mapcat (fn [{:keys [name problems]}] (map #(str name ": " %) problems)) v1)
-        client (-> (client-checks/run-all) (into (flow-checks/run-all)) (into (async-checks/run-all)) (into (transport-checks/run-all)))
+        client (-> (client-checks/run-all) (into (flow-checks/run-all)) (into (async-checks/run-all)) (into (transport-checks/run-all))
+                   (into (mapv #(check/run-one literal-checks/checks {} %) (sort (keys literal-checks/checks)))))
         client-problems (mapcat (fn [{:keys [name problems]}] (map #(str name ": " %) problems)) client)
         all (into (vec problems) (concat client-problems (bitmap-u32-unsigned-problems) (string-problems) (string-vectors/behavior-problems) (cache-checks/problems)))]
     (println "peer-v1 checks:" (count v1) "tests, slowest"

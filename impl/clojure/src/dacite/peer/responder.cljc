@@ -53,9 +53,27 @@
    **Stream cap (C11, C12).** The table enforces this side's advertised
    `max-streams`, and a value above 64 is read as 64. A `get` past the cap
    is `error overloaded` and does not start. FIN, `cancel`, and the floor
-   each free the slot at once; the id stays used. Items are sent as node
-   items. `dacite.peer.items/encode-value` chooses a literal, and this
-   responder does not call it.
+   each free the slot at once; the id stays used.
+
+   **Literals (peer-v1 3.2, C24).** Each item is chosen by
+   `dacite.peer.items/encode-value`, from the root of the `get` down in reveal
+   order. A value is sent as one literal item when the literal is at most the
+   cap (`:max-literal-bytes`, default 4096 wire bytes, one leaf page, and never
+   more than a frame payload) and shorter on the wire than the node items the
+   peer would still need; the peer rebuilds it, re-fuses it and checks its hash
+   (C28), so compute is spent to save network and storage. A value over the cap
+   is always a node item and its children are chosen the same way, so a large
+   blob, vector or map streams, resumes and dedups page by page and only its
+   small missing subtrees are literals. What the peer needs is what the
+   session record does not hold: the responder learns what the peer has only from
+   what it sent this session (the record, C19; an `ack` refreshes it), because a
+   `get` carries no have-list. So a first `get` is literals wherever one fits, and
+   a `get` after a change keeps node items on the path whose children the peer
+   holds (they are cheaper than a literal that repeats them), and sends a
+   literal for a subtree that is all new. A literal records every node it
+   realizes, so later `get`s skip them as well. A peer holding more than the
+   record says (from another peer) gets some of it again, which it stores
+   as a no-op.
 
    **Store reads may be asynchronous (M1.3).** A `get` reads the store through
    `dacite.store.chain/with-reads`, so a store that settles late works as well as
@@ -72,10 +90,10 @@
   (:require [dacite.hash :as hash]
             [dacite.peer.bucket :as bucket]
             [dacite.peer.frame :as frame]
+            [dacite.peer.items :as items]
             [dacite.peer.msg :as msg]
             [dacite.peer.rates :as rates]
             [dacite.host :as host]
-            [dacite.reveal :as reveal]
             [dacite.store :as store]
             [dacite.store.chain :as chain]
             [dacite.value.types :as types]
@@ -147,12 +165,20 @@
      :close!    (fn [peer-id]) close the connection
      :now       (fn [] milliseconds): the clock
      :buffered  (fn [peer-id stream-id] bytes): what the stream's channel holds
-     :hello     this side's hello (default `default-hello`)"
-  [{:keys [store send! close! now buffered hello]
+     :hello     this side's hello (default `default-hello`)
+     :literals? false sends node items only, never a literal (default true;
+                the pacing checks use it to get many small items)
+     :max-literal-bytes  the largest literal item in wire bytes, header
+                included (default `items/default-max-literal-bytes`, 4096; nil
+                means only the frame payload). A value over it is node items."
+  [{:keys [store send! close! now buffered hello literals?]
     :or {send! (fn [_ _]) close! (fn [_]) buffered (fn [_ _] 0)
          now (fn [] #?(:clj (System/currentTimeMillis) :cljs (.now js/Date)))
-         hello default-hello}}]
+         hello default-hello literals? true}
+    :as opts}]
   {:store store :send! send! :close! close! :now now :buffered buffered :hello hello
+   :literals? literals?
+   :max-literal-bytes (get opts :max-literal-bytes items/default-max-literal-bytes)
    :state (atom {:sessions {}})})
 
 (defn- own-rates [r] (get (:hello r) "rates"))
@@ -231,33 +257,23 @@
             (recur (next sizes) last-idx tail (conj ends last-idx))))))))
 
 (defn- plan-items
-  "Item frames for `hashes`, and per frame the hex keys whose item ends there.
-   The root is the caller's concern: every hash here is sent."
-  [st hashes sid max-frame]
+  "Item frames for the reveal of `root`, and per frame the hex keys the peer
+   holds once the items that end there are stored. `items/encode-value` picks
+   each item: a literal for a value the peer holds none of (or little of), a
+   node item otherwise; what the session already sent (`record`) is not sent
+   again, except the root (C20)."
+  [st root sid max-frame record literals? max-literal-bytes]
   (let [room (- max-frame frame/header-bytes)
-        encoded (mapv (fn [h]
-                        {:hk (store/hash->hex h)
-                         :bytes (bin/encode-item {:enc :node :hash h
-                                                  :entry (store/await (store/s-get st h))})})
-                      hashes)
-        frames (frame/chunk-items sid (mapv :bytes encoded) {:max-frame-bytes max-frame})
-        ends (item-end-indexes (mapv #(bin/byte-len (:bytes %)) encoded) room)]
+        {:keys [items covers]} (items/encode-value st root {:max-frame-bytes max-frame
+                                                            :held (:set record)
+                                                            :literals? literals?
+                                                            :max-literal-bytes max-literal-bytes})
+        frames (frame/chunk-items sid items {:max-frame-bytes max-frame})
+        ends (item-end-indexes (mapv bin/byte-len items) room)]
     {:frames frames
-     :ends (reduce (fn [v [idx hk]] (update v idx (fnil conj #{}) hk))
+     :ends (reduce (fn [v [idx hks]] (update v idx (fnil into #{}) hks))
                    (vec (repeat (count frames) #{}))
-                   (map vector ends (map :hk encoded)))}))
-
-(defn- pages-to-send
-  "Reveal order of `h`, without hashes the session has already sent, except
-   `h` itself: the root of a get is always sent (C20)."
-  [st h record]
-  (let [skip (:set record)
-        root (store/hash->hex h)]
-    (into []
-          (remove (fn [x]
-                    (let [k (store/hash->hex x)]
-                      (and (not= k root) (contains? skip k)))))
-          (reveal/page-order st h))))
+                   (map vector ends covers))}))
 
 (defn- start-stream! [r peer sid value plan]
   (let [{:keys [now]} r
@@ -329,7 +345,8 @@
                             session (get-in @(:state r) [:sessions peer])
                             {:keys [max-frame record]} session]
                         (when (some? (store/await (store/s-get view h)))
-                          (plan-items view (pages-to-send view h record) stream max-frame))))
+                          (plan-items view h stream max-frame record (:literals? r)
+                                      (:max-literal-bytes r)))))
                     ;; the walk reads the whole value: fetch it a subtree at a time
                     {:expand types/child-hashes}))
                 ;; the store failed: this stream only, and the session lives

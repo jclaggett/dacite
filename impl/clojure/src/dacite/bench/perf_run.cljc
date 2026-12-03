@@ -82,12 +82,12 @@
 
 (defn wire-table [rows]
   (str
-   (table ["fixture" "phase" "entries" "msgs" "raw-bytes" "bytes" "ovh%" "flag" "resp-bytes" "ms"
-           "saved vs cold-changed"]
+   (table ["fixture" "phase" "entries" "stored-bytes" "msgs" "raw-bytes" "bytes" "ovh%" "flag"
+           "resp-bytes" "ms" "saved vs cold-changed"]
           (for [r rows
                 phase [:cold :resync :cold-changed]
                 :let [x (get r phase)]]
-            [(:fixture r) (name phase) (fmt-int (:entries x)) (fmt-int (:msgs x))
+            [(:fixture r) (name phase) (fmt-int (:entries x)) (fmt-int (:stored-bytes x)) (fmt-int (:msgs x))
              (fmt-int (:raw-bytes x)) (fmt-int (:bytes x)) (fmt-ovh (:overhead-pct x))
              (perf/overhead-flag (:overhead-pct x))
              (fmt-int (:resp-bytes x)) (fmt-ms (:ms x))

@@ -135,6 +135,7 @@ the peer tests; no WebRTC), on a simulated clock. Three transfers per fixture:
 | column | meaning |
 |---|---|
 | `entries` | entries the client stored in this transfer |
+| `stored-bytes` | the wire-v1 size of those entries: what the transfer added to the client's store (the disk the value costs the client) |
 | `msgs` | messages on the connection, both directions |
 | `raw-bytes` | the raw payload: `cold`, the whole fixture; `cold-changed`, the whole changed fixture; `resync`, only the data that changed (see below) |
 | `bytes` | their bytes, both directions (what crosses the wire) |
@@ -145,6 +146,10 @@ the peer tests; no WebRTC), on a simulated clock. Three transfers per fixture:
 | `saved vs cold-changed` | on the `resync` row: `100 − 100 × resync bytes / cold-changed bytes`, what dedup saves |
 
 ## A baseline (base cbacc51, one run each)
+
+(The wire figures in this section are from before the responder sent literals.
+Storage is unchanged since; for the wire see "The responder sends literals"
+below.)
 
 Entries, bytes and overhead are identical on the JVM and nbb, except disk bytes
 (the file store's EDN files are larger on nbb, LMDB pages are the same) and the
@@ -231,3 +236,142 @@ Reading it:
 * The overhead above is for these small fixtures. It is a baseline to move, not a
   verdict: a larger payload amortizes the per-entry cost (compare the 65,536-byte
   blob at 5.7% with the 211-byte map at 3,495%).
+
+## The responder sends literals (base 359743f)
+
+Before, the responder sent node items only: one item per entry, each with its
+hash and framing, so a cold read of the 12-key map was 57 items and 11,731 bytes
+for 211 bytes of data. Now `dacite.peer.items/encode-value` chooses per value
+(spec 3.2, rule "compute < storage < network": if the receiver can rebuild and
+re-fuse a structure locally, send the literal), for small values only.
+
+**Heuristic.** Walking the reveal order from the root, for each value that the
+receiver is not believed to hold:
+
+1. a **literal** if it is at most the **cap** and shorter on the wire than the
+   node items it would replace *that the receiver still needs*; it covers
+   everything below it;
+2. otherwise a **node item**, and its children are decided the same way. Above
+   the cap a value is always a node item, whatever the comparison: the size
+   comparison only applies at or under it.
+
+**The cap.** `:max-literal-bytes`, the largest literal item in wire bytes (the
+item header included), on `items/encode-value` and on the responder
+(`responder/responder {:max-literal-bytes n}`). Default
+`items/default-max-literal-bytes`, **4096**. `nil` means only the frame payload
+limit (`max-frame - 6`: 16,378 bytes at the default frame, 8,186 at the
+smallest); a larger number is cut to that, so a literal never spans frames.
+
+Why 4096:
+
+* It is the leaf page budget (`value.lit/page-budget`). A literal is then never
+  bigger than the biggest node item (about 4.2 KB), so a literal is as cheap to
+  stream, pace, cancel and resume as one node item, and carries about one page.
+* It keeps a large value as node items, so it streams, resumes and dedups page
+  by page (a `get` after a change resends the changed path, not the value).
+  A big value still uses literals for its small missing subtrees, below the cap.
+* It bounds the CPU of a literal. The responder builds and hashes it and the
+  receiver rebuilds and hashes it again; that is linear in the bytes, and
+  nbb interprets the hash (about 150 ms per KB). Left to the frame limit (16 KB)
+  the 2,000-integer vector cost 4.96 s on nbb for a cold read (see "uncapped"
+  below); at 4 KB no literal costs more than about 0.6 s there.
+* Under the cap is where the saving is: the small and deep maps (545 and 3,591
+  bytes against 11,731 and 110,504) are single literals. A map of about 85
+  entries or more stops being one.
+
+**What the receiver holds.** There is no have-list in `get`. The responder uses
+its per-session record of hashes it has sent (C19-C23): a hash is recorded when
+the frame that finishes its item is written, and a literal records every node it
+realizes. `ack` only refreshes that record and is a hint (C23). A receiver that
+got parts from another peer is not known to hold them: the responder re-sends
+them (a literal or node items), and the receiver stores the duplicates as no-ops.
+A have-list or filter in `get` is a protocol change and is not part of this.
+
+**Receiver.** Unchanged: it rebuilds the literal in a scratch store, re-fuses it,
+checks the root hash against the one it asked for, and stores the entries
+reachable from that root. A mismatch is a fatal `error bad-entry` (check
+`a-literal-with-the-wrong-hash-is-rejected`). The client now stores only
+the reachable entries of a literal (the rebuild's intermediate writes are
+dropped), so `stored-bytes` equals the sender's.
+
+**Acks.** The client acks only the roots it requested, once each, not every
+page (check `acks-name-only-the-requested-roots`).
+
+**Protocol:** no wire or version change. Literals are in peer-v1; the old client
+and a new responder interoperate (a literal is a legal item), and an old
+responder with a new client sends node items as before.
+
+Before and after (full scale, one run each, same machine; `ovh%` against the raw
+EDN size, flags `!` over 100%, `ok` under 10%). "before" is main (node items
+only); "after" has the 4096 cap; "uncapped" is the first version of this change,
+literals up to the frame payload (`:max-literal-bytes nil`), kept to show what the
+cap does. `stored B` is what the transfer added to the client's store and is the
+same before and after (the entries are the same, only the transfer changed), as
+are the storage benchmark's entries, bytes and disk bytes; only its times move
+with noise.
+
+JVM:
+
+| fixture | phase | bytes before | bytes after (cap 4096) | bytes uncapped | ovh% before | ovh% after | flag before | flag after | msgs b/a | ms before | ms after (cap) | ms uncapped |
+|---|---|---:|---:|---:|---:|---:|:-:|:-:|:-:|---:|---:|---:|
+| small-map | cold | 11,731 | 545 | 545 | 5,460% | 158.3% | ! | ! | 3/3 | 31.0 | 15.95 | 14.37 |
+| small-map | resync | 1,535 | 548 | 548 | 16,956% | 5,989% | ! | ! | 3/3 | 11.22 | 14.61 | 15.44 |
+| small-map | cold-changed | 12,003 | 548 | 548 | 5,483% | 154.9% | ! | ! | 3/3 | 24.23 | 19.51 | 15.48 |
+| deep-nested-map | cold | 110,504 | 3,591 | 3,591 | 4,753% | 57.7% | ! | - | 9/3 | 308.56 | 74.69 | 71.7 |
+| deep-nested-map | resync | 45,834 | 3,600 | 3,600 | 269,512% | 21,076% | ! | ! | 5/3 | 94.5 | 75.25 | 71.5 |
+| deep-nested-map | cold-changed | 110,513 | 3,600 | 3,600 | 4,734% | 57.5% | ! | - | 9/3 | 215.29 | 78.48 | 71.06 |
+| large-vector | cold | 18,828 | 17,509 | 16,287 | -10.3% | -16.6% | ok | ok | 4/4 | 77.31 | 106.72 | 445.56 |
+| large-vector | resync | 6,973 | 6,698 | 6,698 | 348,550% | 334,800% | ! | ! | 3/3 | 27.38 | 30.68 | 539.06 |
+| large-vector | cold-changed | 18,828 | 17,509 | 16,287 | -10.2% | -16.5% | ok | ok | 4/4 | 37.18 | 108.46 | 373.04 |
+| large-blob | cold | 70,939 | 70,010 | 67,880 | 8.2% | 6.8% | ok | ok | 8/8 | 134.73 | 116.0 | 278.41 |
+| large-blob | resync | 7,271 | 7,138 | 6,996 | 727,000% | 713,700% | ! | ! | 3/3 | 13.55 | 13.18 | 23.37 |
+| large-blob | cold-changed | 70,939 | 70,010 | 67,880 | 8.2% | 6.8% | ok | ok | 8/8 | 116.07 | 112.91 | 277.45 |
+| repeated-subvalues | cold | 31,964 | 22,352 | 22,352 | 9.2% | -23.7% | ok | ok | 4/4 | 34.65 | 28.98 | 44.14 |
+| repeated-subvalues | resync | 4,523 | 3,735 | 3,735 | 32,207% | 26,579% | ! | ! | 3/3 | 22.48 | 9.66 | 12.3 |
+| repeated-subvalues | cold-changed | 32,774 | 22,443 | 22,443 | 11.9% | -23.4% | - | ok | 4/4 | 65.93 | 26.21 | 45.87 |
+
+NBB:
+
+| fixture | phase | bytes before | bytes after (cap 4096) | bytes uncapped | ovh% before | ovh% after | flag before | flag after | msgs b/a | ms before | ms after (cap) | ms uncapped |
+|---|---|---:|---:|---:|---:|---:|:-:|:-:|:-:|---:|---:|---:|
+| small-map | cold | 11,731 | 545 | 545 | 5,460% | 158.3% | ! | ! | 3/3 | 295.2 | 159.72 | 141.87 |
+| small-map | resync | 1,535 | 548 | 548 | 16,956% | 5,989% | ! | ! | 3/3 | 65.43 | 150.25 | 160.67 |
+| small-map | cold-changed | 12,003 | 548 | 548 | 5,483% | 154.9% | ! | ! | 3/3 | 349.55 | 152.39 | 184.78 |
+| deep-nested-map | cold | 110,504 | 3,591 | 3,591 | 4,753% | 57.7% | ! | - | 9/3 | 2882.28 | 957.99 | 1053.83 |
+| deep-nested-map | resync | 45,834 | 3,600 | 3,600 | 269,512% | 21,076% | ! | ! | 5/3 | 1202.31 | 962.65 | 962.9 |
+| deep-nested-map | cold-changed | 110,513 | 3,600 | 3,600 | 4,734% | 57.5% | ! | - | 9/3 | 2803.37 | 942.22 | 980.19 |
+| large-vector | cold | 18,828 | 17,509 | 16,287 | -10.3% | -16.6% | ok | ok | 4/4 | 226.61 | 363.13 | 4960.84 |
+| large-vector | resync | 6,973 | 6,698 | 6,698 | 348,550% | 334,800% | ! | ! | 3/3 | 89.11 | 122.44 | 5298.43 |
+| large-vector | cold-changed | 18,828 | 17,509 | 16,287 | -10.2% | -16.5% | ok | ok | 4/4 | 179.7 | 350.4 | 4592.57 |
+| large-blob | cold | 70,939 | 70,010 | 67,880 | 8.2% | 6.8% | ok | ok | 8/8 | 282.68 | 249.75 | 623.53 |
+| large-blob | resync | 7,271 | 7,138 | 6,996 | 727,000% | 713,700% | ! | ! | 3/3 | 71.85 | 65.49 | 94.58 |
+| large-blob | cold-changed | 70,939 | 70,010 | 67,880 | 8.2% | 6.8% | ok | ok | 8/8 | 285.37 | 246.08 | 628.53 |
+| repeated-subvalues | cold | 31,964 | 22,352 | 22,352 | 9.2% | -23.7% | ok | ok | 4/4 | 430.74 | 364.51 | 531.67 |
+| repeated-subvalues | resync | 4,523 | 3,735 | 3,735 | 32,207% | 26,579% | ! | ! | 3/3 | 148.03 | 168.63 | 201.74 |
+| repeated-subvalues | cold-changed | 32,774 | 22,443 | 22,443 | 11.9% | -23.4% | - | ok | 4/4 | 423.36 | 346.86 | 498.9 |
+
+Reading it:
+
+* **Small values:** the small and deep maps are the same capped and uncapped:
+  a cold read is 545 and 3,591 bytes (11,731 and 110,504 before) and the deep
+  map's cold read is under the 100% flag (57.7%). Their messages fall from 9 to
+  3 on the deep map, and the time is down (JVM 309 to 75 ms, nbb 2,882 to 958 ms
+  for the deep map).
+* **Large values are node items again.** The large vector's cold read is 17,509
+  bytes (18,828 before, 16,287 uncapped) and 107 ms on the JVM and 363 ms on nbb
+  (77 and 227 ms before; 446 and 4,961 ms uncapped). The blob is 70,010 bytes
+  (70,939 before, 67,880 uncapped) at 116 ms JVM and 250 ms nbb (135 and 283 ms
+  before). The saving that is left comes from the small literals inside
+  them: 7% on the vector and 1.3% on the blob.
+* **Repeated subvalues** do not depend on the cap (each part is small): 22,352
+  bytes cold (31,964 before).
+* **Resyncs** of the large values are node items on the changed path (the
+  vector 6,698 bytes, the blob 7,138; 6,973 and 7,271 before) and dedup still
+  saves 62% and 90% against a cold read. The small and deep map resyncs are
+  literals (548 and 3,600 bytes against 1,535 and 45,834) so their
+  "saved vs cold-changed" is 0%: the rule working, not dedup failing. The
+  overhead of a 9 or 17 byte change stays over 100% (the smallest value that
+  carries it is the map).
+* The CPU cost left is the literal for values under the cap. A responder could
+  keep a built literal per root and not build it again for the next peer; not
+  done.

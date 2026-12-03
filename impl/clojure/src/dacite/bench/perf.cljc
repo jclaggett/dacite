@@ -414,14 +414,21 @@
     (link/open-client-channel! cl c "server" cb)
     {:clock clock :ca ca :r r :c c :resp resp :dst dst}))
 
+(defn- store-wire-bytes
+  "Wire-v1 bytes of every entry in memory store `st`."
+  [st]
+  (reduce + 0 (map bytes/wire-bytes (vals @(:data st)))))
+
 (defn- transfer!
   "Ask for `root` on the client of `net` and run, in 50 ms simulated steps, until
    it is done (at most `limit` steps). Returns the changes in the counters:
-   `{:msgs :bytes :resp-msgs :resp-bytes :entries :ms :sim-ms :done?}`."
+   `{:msgs :bytes :resp-msgs :resp-bytes :entries :stored-bytes :ms :sim-ms
+   :done?}`; `:stored-bytes` is what the client's store grew by (wire-v1 size)."
   [{:keys [clock ca r c resp dst]} root]
   (let [before-wire (mem/stats ca)
         before-resp @resp
         before-n (:entries (store/await (store/local-stats dst)))
+        before-stored (store-wire-bytes dst)
         t0 (now-ms)
         sim0 @clock
         _ (do (client/request! c root) (mem/pump! ca))
@@ -439,6 +446,7 @@
      :resp-msgs (- (:msgs @resp) (:msgs before-resp))
      :resp-bytes (- (:bytes @resp) (:bytes before-resp))
      :entries (- (:entries (store/await (store/local-stats dst))) before-n)
+     :stored-bytes (- (store-wire-bytes dst) before-stored)
      :ms ms
      :sim-ms (- @clock sim0)
      :done? (client/done? c root)}))
