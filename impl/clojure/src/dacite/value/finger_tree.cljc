@@ -13,7 +13,7 @@
    Node types (stored as [type-name data]):
    - [\"ft/empty\"  {:measure m}]
    - [\"ft/digit\"  {:children [h...] :measure m}]  ; pointer page (legacy)
-   - [\"ft/digit\"  {:body lit :measure m}]         ; 1k literal page
+   - [\"ft/digit\"  {:body lit :measure m}]         ; literal page (lit/page-budget)
    - [\"ft/node\"   {:children [h...] :measure m}]
    - [\"ft/node\"   {:body lit :measure m}]
    - [\"ft/deep\"   {:left h :spine h :right h :measure m}]
@@ -24,8 +24,10 @@
    collection nodes (vector/string/blob/…), never a bare ft/* spine.
    See docs/design/ft-single-elision.md.
 
-   A digit or node is a page of about 1,024 encoded bytes. Writers still
-   emit pointer pages (`:children`, 1–32 hashes). Readers dual-read
+   A digit or node is a page filled to `lit/page-budget` (4,096) payload
+   bytes: runs of elements, inline nested literals and refs (32 bytes a ref
+   in a run, so a page of only refs holds up to 127; 85 measured). Legacy
+   pointer pages (`:children`, 1–32 hashes) are still read. Readers dual-read
    `:body` sequence literals (run/repeat/ref/nested lits). A u8 run's
    `:values` is a copied byte array (Uint8Array on CLJS). See
    docs/design/dense-sequence-leaves.md."

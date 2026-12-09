@@ -20,9 +20,11 @@
    written to the backend (`write-ms`), then read back one by one (`read-ms`).
    `entries` and `bytes` count what is reachable from the root (`bytes` is the
    wire-v1 size of each entry, the same on every backend); `disk-bytes` is the
-   size on disk (nil for memory). `raw-bytes` is the size of the plain data
-   (below) and `overhead-pct` and `disk-overhead-pct` are `(stored - raw) / raw`
-   for `bytes` and `disk-bytes`.
+   size on disk (nil for memory). `raw-bytes` is the raw size of the plain data
+   (below: the leaf-only encoding), `excess` is `bytes - raw`, and `ovh-bp` and
+   `disk-ovh-bp` are
+   `(stored - raw) / raw` in basis points (100 = 1%) for `bytes` and
+   `disk-bytes`.
 
    Wire (`wire-rows`): a client with an empty store reads the fixture from a
    responder over the in-memory transport (`dacite.peer.transport.mem`; not
@@ -32,16 +34,21 @@
    client, so `resync` against it is what dedup saves. Each has `msgs` and
    `bytes` (both directions of the connection), `resp-msgs` and `resp-bytes` (the
    responder's share), `entries` (new entries the client stored) and `ms` (real
-   time of the whole transfer). Each also has `raw-bytes` and `overhead-pct`
-   (`(bytes - raw) / raw`): for `cold` and `cold-changed` the raw size of the
-   whole value, for `resync` the raw size of only the data that changed.
+   time of the whole transfer). Each also has `raw-bytes`, `excess` and `ovh-bp`:
+   for `cold` and `cold-changed` raw is the whole value, for `resync` only what
+   is novel to the client. A row also has `h` (the handshake floor: the bytes of
+   the smallest cold read, `h-bytes`) and `p0-bytes` (asking again for a root the
+   client holds; 0).
 
-   Raw payload (`raw-size`, `changed-size`): the size in UTF-8 bytes of the
-   plain data as compact EDN (`compact-edn`: one space between elements, no
-   commas, map entries in key order) with a blob counted as its own bytes (EDN
-   has no bytes). The size is computed structurally, so it is the same on every
-   host. docs/design/perf-baseline.md has the exact definition."
+   Raw payload: `dacite.bench.raw` (Dacite's own encoding of just the leaves, no
+   dedup; `raw/raw-size`, `raw/novel-size`). Integers only, the same on every
+   host. docs/design/perf-baseline.md has the exact definition.
+
+   Edge fixtures (`edge-fixtures`): `zero-blob` and `repeated-subvalues` repeat
+   their data on purpose, which Dacite dedups and raw does not. They are sanity
+   checks, excluded from targets; a negative overhead there is \"dedup won\"."
   (:require [clojure.string :as str]
+            [dacite.bench.raw :as raw]
             [dacite.peer.client :as client]
             [dacite.peer.link :as link]
             [dacite.peer.responder :as responder]
@@ -88,6 +95,11 @@
                (dotimes [i n] (aset b i (mod (r) 256)))
                b))))
 
+(defn zero-bytes
+  "`n` zero bytes, as host bytes."
+  [n]
+  #?(:clj (byte-array n) :cljs (js/Uint8Array. n)))
+
 (defn bump-byte
   "A copy of host bytes `bs` with the byte at `i` changed."
   [bs i]
@@ -103,8 +115,8 @@
 
 (def sizes
   "Fixture sizes per scale."
-  {:full {:map-keys 12 :depth 60 :vec-len 2000 :blob-len 65536 :items 600}
-   :smoke {:map-keys 3 :depth 4 :vec-len 20 :blob-len 6000 :items 12}})
+  {:full {:map-keys 12 :depth 60 :vec-len 2000 :blob-len 65536 :items 600 :str-vec-len 500 :blob-vec-len 500}
+   :smoke {:map-keys 3 :depth 4 :vec-len 20 :blob-len 6000 :items 12 :str-vec-len 20 :blob-vec-len 20}})
 
 ;; Plain data
 
@@ -125,6 +137,20 @@
   (let [r (rng 3)]
     (vec (repeatedly n r))))
 
+(defn- string-vector
+  "`n` distinct 3-character strings: a vector Dacite stores as a run of
+   strings."
+  [n]
+  (mapv (fn [i] (str (char (+ 97 (mod i 26)))
+                     (char (+ 97 (mod (quot i 26) 26)))
+                     (char (+ 97 (mod (quot i 676) 26)))))
+        (range n)))
+
+(defn- blob-vector
+  "`n` distinct 3-byte blobs: a vector Dacite stores as a run of blobs."
+  [n]
+  (mapv (fn [i] (seeded-bytes 3 (+ 1000 i))) (range n)))
+
 (defn- repeated-vector
   "`n` items drawn (by seed) from five distinct small maps, so the same few
    subvalues appear again and again."
@@ -137,7 +163,7 @@
 (defn fixtures
   "The fixtures for `scale` (`:full` or `:smoke`), in a fixed order."
   [scale]
-  (let [{:keys [map-keys depth vec-len blob-len items]} (get sizes scale)]
+  (let [{:keys [map-keys depth vec-len blob-len items str-vec-len blob-vec-len]} (get sizes scale)]
     [{:name "small-map"
       :plain (fn [] (small-map map-keys))
       :plain-changed (fn [] (assoc (small-map map-keys) "key-1" "changed"))}
@@ -150,6 +176,15 @@
      {:name "large-blob"
       :plain (fn [] (seeded-bytes blob-len 4))
       :plain-changed (fn [] (bump-byte (seeded-bytes blob-len 4) (quot blob-len 2)))}
+     {:name "zero-blob"
+      :plain (fn [] (zero-bytes blob-len))
+      :plain-changed (fn [] (bump-byte (zero-bytes blob-len) (quot blob-len 2)))}
+     {:name "string-vector"
+      :plain (fn [] (string-vector str-vec-len))
+      :plain-changed (fn [] (assoc (string-vector str-vec-len) (quot str-vec-len 2) "changed"))}
+     {:name "blob-vector"
+      :plain (fn [] (blob-vector blob-vec-len))
+      :plain-changed (fn [] (assoc (blob-vector blob-vec-len) (quot blob-vec-len 2) (seeded-bytes 3 999999)))}
      {:name "repeated-subvalues"
       :plain (fn [] (repeated-vector items))
       :plain-changed (fn [] (conj (repeated-vector items) {"kind" "new"}))}]))
@@ -186,90 +221,29 @@
   [fx st]
   (->value st ((:plain-changed fx))))
 
-;; -----------------------------------------------------------------------------
-;; Raw payload: the plain data with no Dacite structure
-
-(defn utf8-len
-  "Number of UTF-8 bytes of string `s`."
-  [s]
-  #?(:clj (alength (.getBytes ^String s "UTF-8"))
-     :cljs (.byteLength js/Buffer s "utf8")))
-
-(defn- bytes-len [bs]
-  #?(:clj (alength ^bytes bs) :cljs (.-length bs)))
-
-(defn- scalar-text [x] (if (string? x) (pr-str x) (str x)))
-
-(defn compact-edn
-  "Compact EDN text of plain data `x` without blobs: elements separated by one
-   space (no commas), map entries ordered by the text of their key. For the
-   size, see `raw-size` (which also counts blobs)."
-  [x]
-  (cond
-    (map? x) (str "{" (str/join " " (map (fn [[k z]] (str (compact-edn k) " " (compact-edn z)))
-                                          (sort-by (comp compact-edn key) x)))
-                  "}")
-    (vector? x) (str "[" (str/join " " (map compact-edn x)) "]")
-    :else (scalar-text x)))
-
-(defn raw-size
-  "Bytes of the raw payload of plain data `x`: the UTF-8 length of its
-   `compact-edn`, with a blob counted as its own length."
-  [x]
-  (cond
-    (bytes-value? x) (bytes-len x)
-    (map? x) (+ 2 (reduce + (map (fn [[k z]] (+ (raw-size k) 1 (raw-size z))) x))
-                (max 0 (dec (count x))))
-    (vector? x) (+ 2 (reduce + (map raw-size x)) (max 0 (dec (count x))))
-    :else (utf8-len (scalar-text x))))
-
-(defn- bytes-diff
-  "Bytes of `b` that differ from `a` at the same index, plus any beyond `a`."
-  [a b]
-  (let [la (bytes-len a) lb (bytes-len b)]
-    (+ (max 0 (- lb la))
-       (count (remove true? (map = a b))))))
-
-(defn changed-size
-  "Raw bytes of only the data that changed from `a` to `b` (plain data):
-   equal is 0; two maps, the sum over the keys of `b` of `changed-size` of the
-   value for a key `a` has, or key, a space and value (`raw-size`s) for a new
-   key; two vectors, the sum over the indexes of `b` of `changed-size` for an
-   index `a` has, or `raw-size` of the element for an added one; two blobs, the
-   bytes that differ (and any added); anything else `raw-size` of `b`. Removed
-   keys and elements, and the brackets and separators of an unchanged collection,
-   count nothing."
-  [a b]
-  (cond
-    (and (bytes-value? a) (bytes-value? b)) (bytes-diff a b)
-    (= a b) 0
-    (and (map? a) (map? b))
-    (reduce + (map (fn [[k z]] (if (contains? a k)
-                                 (changed-size (get a k) z)
-                                 (+ (raw-size k) 1 (raw-size z))))
-                   b))
-    (and (vector? a) (vector? b))
-    (reduce + (map-indexed (fn [i z] (if (< i (count a)) (changed-size (nth a i) z) (raw-size z)))
-                           b))
-    :else (raw-size b)))
-
-(defn overhead-pct
-  "`(stored - raw) / raw` as a percentage; nil when either is missing or raw is 0."
-  [stored raw]
-  (when (and stored raw (pos? raw))
-    (/ (* 100.0 (- stored raw)) raw)))
-
-(def ^:const over-limit "Overhead above this percentage is flagged." 100.0)
-(def ^:const target "Overhead below this percentage meets the target." 10.0)
+(def ^:const over-limit "Overhead above this (basis points, 100%) is flagged." 10000)
+(def ^:const target "Overhead below this (basis points, 10%) meets the target." 1000)
 
 (defn overhead-flag
-  "`\"!\"` when any of the overheads (nil ones are ignored) is over 100%, `\"ok\"`
-   when there is one and all are under 10%, else `\"\"`."
-  [& pcts]
-  (let [ps (remove nil? pcts)]
+  "`\"!\"` when any of the overheads in basis points (nil ones are ignored) is
+   over 100%, `\"ok\"` when there is one and all are under 10%, else `\"\"`.
+   Rough marks until the model-based targets (benchmark spec, section 9)."
+  [& bps]
+  (let [ps (remove nil? bps)]
     (cond (some #(> % over-limit) ps) "!"
           (and (seq ps) (every? #(< % target) ps)) "ok"
           :else "")))
+
+(def edge-fixtures
+  "Fixtures that repeat their data on purpose, which Dacite dedups and raw (no
+   dedup) does not: sanity checks, excluded from targets. Their overhead may be
+   negative (\"dedup won\")."
+  #{"zero-blob" "repeated-subvalues"})
+
+(defn edge?
+  "Whether the fixture named `fixture` is an edge fixture."
+  [fixture]
+  (contains? edge-fixtures fixture))
 
 (defn select-fixtures
   "The fixtures of `scale` whose name contains one of the strings in `only`
@@ -358,14 +332,15 @@
                                         0 entries))
             stored (reduce + 0 (map (fn [[_ e]] (bytes/wire-bytes e)) entries))
             disk ((:disk-bytes be) dir)
-            raw (raw-size ((:plain fx)))]
+            raw (raw/raw-size ((:plain fx)))]
         {:fixture (:name fx) :backend (:name be)
          :entries (count entries)
          :raw-bytes raw
          :bytes stored
-         :overhead-pct (overhead-pct stored raw)
+         :excess (raw/excess stored raw)
+         :ovh-bp (raw/ovh-bp stored raw)
          :disk-bytes disk
-         :disk-overhead-pct (overhead-pct disk raw)
+         :disk-ovh-bp (raw/ovh-bp disk raw)
          :build-ms build-ms :write-ms write-ms :read-ms read-ms
          :read-ok? (= n (count entries))})
       (finally ((:close be) st)))))
@@ -451,31 +426,76 @@
      :sim-ms (- @clock sim0)
      :done? (client/done? c root)}))
 
-(defn- wire-row
-  [fx]
+(defn cold-read
+  "One cold read of plain data `x` into an empty client: the transfer's
+   counters (`transfer!`)."
+  [x]
+  (let [src (store/mem-store)
+        root (v/hash (->value src x))]
+    (transfer! (peer-net src (store/mem-store)) root)))
+
+(defn h-bytes
+  "The handshake floor `H`: the bytes, both directions, of the smallest cold
+   read, the one-element vector `[0]` into an empty client (connection hellos
+   excluded, as in every transfer)."
+  []
+  (:bytes (cold-read [0])))
+
+(defn wire-row
+  "The wire measures of fixture `fx` (`h`: the run's handshake floor)."
+  [fx h]
   (let [src (store/mem-store)
         plain ((:plain fx))
         plain' ((:plain-changed fx))
         x (v/hash (->value src plain))
         x' (v/hash (->value src plain'))
-        raw (raw-size plain)
-        raw' (raw-size plain')
-        raw-change (changed-size plain plain')
-        phase (fn [m raw-bytes] (assoc m :raw-bytes raw-bytes :overhead-pct (overhead-pct (:bytes m) raw-bytes)))
+        raw (raw/raw-size plain)
+        raw' (raw/raw-size plain')
+        raw-novel (raw/novel-size plain plain')
+        phase (fn [m raw-bytes] (assoc m :raw-bytes raw-bytes
+                                       :excess (raw/excess (:bytes m) raw-bytes)
+                                       :ovh-bp (raw/ovh-bp (:bytes m) raw-bytes)))
         entries (count (gc/mark-reachable src x))
         entries' (count (gc/mark-reachable src x'))
         net (peer-net src (store/mem-store))
         cold (phase (transfer! net x) raw)
-        resync (phase (transfer! net x') raw-change)
+        resync (phase (transfer! net x') raw-novel)
+        p0 (transfer! net x')
         cold-changed (phase (transfer! (peer-net src (store/mem-store)) x') raw')]
     {:fixture (:name fx)
      :entries entries :entries-changed entries'
-     :raw-bytes raw :raw-bytes-changed raw' :raw-bytes-change raw-change
+     :raw-bytes raw :raw-bytes-changed raw' :raw-bytes-novel raw-novel
+     :h h :p0-bytes (:bytes p0)
      :cold cold :resync resync :cold-changed cold-changed
-     :saved-pct (when (pos? (:bytes cold-changed))
-                  (- 100.0 (* 100.0 (/ (:bytes resync) (:bytes cold-changed)))))}))
+     :saved-bp (when (pos? (:bytes cold-changed))
+                 (- 10000 (quot (+ (* 20000 (:bytes resync)) (:bytes cold-changed))
+                                (* 2 (:bytes cold-changed)))))}))
 
 (defn wire-rows
-  "Wire rows for the fixtures of `scale` (those matching `only`)."
+  "Wire rows for the fixtures of `scale` (those matching `only`). Every row
+   carries the run's `h` (`h-bytes`)."
   ([scale] (wire-rows scale nil))
-  ([scale only] (mapv wire-row (select-fixtures scale only))))
+  ([scale only]
+   (let [h (h-bytes)]
+     (mapv #(wire-row % h) (select-fixtures scale only)))))
+
+(defn comparable
+  "Rows with what may differ between hosts or runs removed: the times
+   (`:ms`, `:build-ms`, `:write-ms`, `:read-ms`), the size on disk (the file
+   store writes different EDN text on the JVM and nbb) and LMDB rows (nbb may
+   lack the addon). The rest must be identical on the JVM and nbb."
+  [rows]
+  (mapv (fn [r]
+          (let [drop-t #(dissoc % :ms :build-ms :write-ms :read-ms :disk-bytes :disk-ovh-bp)]
+            (reduce (fn [m k] (if (map? (get m k)) (update m k drop-t) m))
+                    (drop-t r) [:cold :resync :cold-changed])))
+        (remove #(= "lmdb" (:backend %)) rows)))
+
+(defn parity-rows
+  "The smoke rows the parity check pins (`dacite.bench.perf-golden`):
+   storage on every backend but LMDB, and the wire rows of the small map and
+   the blob. To refresh after a deliberate change: print this on the JVM, paste
+   it into perf_golden.cljc, and run the check on nbb too."
+  []
+  {:storage (comparable (storage-rows :smoke))
+   :wire (comparable (wire-rows :smoke ["small-map" "large-blob"]))})

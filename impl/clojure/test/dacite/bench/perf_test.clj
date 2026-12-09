@@ -17,8 +17,23 @@
 (deftest fixtures-are-deterministic
   (run-check "fixtures-are-deterministic"))
 
-(deftest overhead-is-measured-against-the-raw-payload
-  (run-check "overhead-is-measured-against-the-raw-payload"))
+(deftest raw-is-the-leaf-only-encoding
+  (run-check "raw-is-the-leaf-only-encoding"))
+
+(deftest leaf-sizes-match-the-encoder
+  (run-check "leaf-sizes-match-the-encoder"))
+
+(deftest raw-is-the-same-on-every-host
+  (run-check "raw-is-the-same-on-every-host"))
+
+(deftest raw-is-below-bytes-except-on-edge-fixtures
+  (run-check "raw-is-below-bytes-except-on-edge-fixtures"))
+
+(deftest string-vector-is-above-raw
+  (run-check "string-vector-is-above-raw"))
+
+(deftest dedup-wins-on-the-edge-fixtures
+  (run-check "dedup-wins-on-the-edge-fixtures"))
 
 (deftest storage-measures-every-fixture-on-every-backend
   (run-check "storage-measures-every-fixture-on-every-backend"))
