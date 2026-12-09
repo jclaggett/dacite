@@ -35,6 +35,27 @@
 (deftest mixed-and-bool-vectors-stay-above-raw
   (run-check "mixed-and-bool-vectors-stay-above-raw"))
 
+(deftest realistic-fixtures-are-portable
+  (run-check "realistic-fixtures-are-portable"))
+
+(deftest novelty-is-exactly-known
+  (run-check "novelty-is-exactly-known"))
+
+(deftest records-sync-every-edit
+  (run-check "records-sync-every-edit"))
+
+(deftest text-document-syncs-every-edit
+  (run-check "text-document-syncs-every-edit"))
+
+(deftest time-series-syncs-every-edit
+  (run-check "time-series-syncs-every-edit"))
+
+(deftest nested-config-syncs-every-edit
+  (run-check "nested-config-syncs-every-edit"))
+
+(deftest worst-rows-are-the-headline
+  (run-check "worst-rows-are-the-headline"))
+
 (deftest dedup-wins-on-the-edge-fixtures
   (run-check "dedup-wins-on-the-edge-fixtures"))
 

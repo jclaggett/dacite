@@ -103,7 +103,7 @@
                (if (> (count items) 1) (run-size items) (lit-size {:type t :body x})))
       (lit-size {:type t :body x}))))
 
-(defn- leaf-key
+(defn leaf-key
   "What makes two leaves the same value: the type and the value (a blob by its
    bytes)."
   [x]

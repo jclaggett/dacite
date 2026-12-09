@@ -13,6 +13,7 @@
             [clojure.data :as data]
             [dacite.bench.perf :as perf]
             [dacite.bench.perf-golden :as golden]
+            [dacite.bench.novelty :as nov]
             [dacite.bench.perf-run :as run]
             [dacite.bench.raw :as raw]
             [dacite.rooted.gc :as gc]
@@ -173,7 +174,8 @@
   (is (= {"small-map" [66 69 12] "deep-nested-map" [216 225 14]
           "large-vector" [166 166 9] "large-blob" [6012 6012 6]
           "zero-blob" [6012 6012 6] "string-vector" [146 150 11] "blob-vector" [146 146 8]
-          "repeated-subvalues" [816 833 8]}
+          "repeated-subvalues" [816 833 8]
+          "records" [356 356 9] "text-document" [287 287 66] "time-series" [231 231 9] "nested-config" [376 376 26]}
          (into {} (map (fn [fx] (let [a ((:plain fx)) b ((:plain-changed fx))]
                                   [(:name fx) [(raw/raw-size a) (raw/raw-size b) (raw/novel-size a b)]]))
                        (perf/fixtures :smoke))))
@@ -205,16 +207,19 @@
     (is (<= (raw/raw-size x) bytes) "raw is at most the bytes sent")))
 
 ;; JUSTIFICATION for the time (rule: a check over about 1.5 s needs one): one
-;; cold read of each smoke target fixture (six of them, the two edge fixtures
-;; excluded), which takes about 1.5 to 1.7 s on nbb.
+;; cold read of each smoke target fixture but the realistic ones (six of them,
+;; the two edge fixtures excluded; the realistic fixtures are read cold in
+;; `records-sync-every-edit` and the like), which takes about 1.5 to 1.7 s on
+;; nbb.
 (defn raw-is-below-bytes-except-on-edge-fixtures
   "Raw is a floor for every fixture that is a target: a cold read sends at
    least its leaves. The edge fixtures repeat their data on purpose and
    Dacite dedups it, so there raw (no dedup) may be above what is sent
    (\"dedup won\"): no floor is asserted on them (the next check pins the zero
-   blob going below). One cold read per target fixture (smoke)."
+   blob going below). One cold read per target fixture (smoke) but the
+   realistic ones (checked with their streams)."
   [_]
-  (doseq [fx (remove #(perf/edge? (:name %)) (perf/fixtures :smoke))
+  (doseq [fx (remove #(or (perf/edge? (:name %)) (perf/realistic? (:name %))) (perf/fixtures :smoke))
           :let [x ((:plain fx))
                 {:keys [bytes done?]} (perf/cold-read x)]]
     (testing (:name fx)
@@ -249,6 +254,136 @@
       (testing nm
         (is (<= (raw/raw-size x) (stored-bytes x)) "raw is at most what is stored")))))
 
+(defn realistic-fixtures-are-portable
+  "The realistic fixtures (records, a text document, a time series, a nested
+   config) are the same plain data and the same values on every host: their
+   raw sizes and slot counts at full scale and their smoke hashes are pinned
+   (this check runs on the JVM and nbb). A whole-number float would throw on
+   the JVM (`raw/leaf-type`), so computing raw also checks there is none. Their
+   text is lowercase ASCII with no `~`, which fresh novel strings use."
+  [_]
+  (is (= ["records" "text-document" "time-series" "nested-config"]
+         (filterv perf/realistic? (map :name (perf/fixtures :smoke))))
+      "four realistic fixtures, in this order")
+  (is (= {"records" [18561 600] "text-document" [15997 263] "time-series" [16153 2005] "nested-config" [10131 305]}
+         (into {} (map (fn [fx] (let [x ((:plain fx))] [(:name fx) [(raw/raw-size x) (count (nov/slots x))]])))
+               (filter #(perf/realistic? (:name %)) (perf/fixtures :full))))
+      "raw bytes and eligible leaves at full scale")
+  (is (= {"records" "3808edf5658e35268090afd75cf93c4e0e1bb93f2dc135086f34617a36b7bc73"
+          "text-document" "a862baff32e85c0c320232851d2b413a82740179ed6cb87e46cd42dc23b3e465"
+          "time-series" "017cb068277177a0d51d260a0d12aaf12966bfb34dd9c8ed7a92d1cc1ed6a8f4"
+          "nested-config" "15bd338c00e11d39466f7885c8285b0911d04d100217483041cf2dc2c9dc7ca4"}
+         (into {} (map (fn [fx] [(:name fx) (hex (perf/build fx (store/mem-store)))]))
+               (filter #(perf/realistic? (:name %)) (perf/fixtures :smoke))))
+      "the same smoke values on every host")
+  (doseq [fx (filter #(perf/realistic? (:name %)) (perf/fixtures :full))
+          :let [x ((:plain fx))]]
+    (testing (:name fx)
+      (is (every? #(re-matches #"[a-z0-9 ./:_-]*" %) (filter string? (raw/leaves x)))
+          "lowercase ASCII text, no ~ or capitals")
+      (is (<= (:stream-ops (:full perf/sizes)) (count (nov/slots x))) "enough slots for a stream"))))
+
+(defn novelty-is-exactly-known
+  "`nov/derive-novel` and `nov/op-stream` replace eligible leaves in place with
+   fresh ones, so the novel data is exactly known (`nov/check-novelty`: the
+   multisets, no novel leaf in V, raw unchanged, raw-novel = raw/novel-size),
+   seeded and the same on every host."
+  [_]
+  (testing "k and slots"
+    (is (= [0 1 1 2 20 3] [(nov/k-of 10 0) (nov/k-of 10 1) (nov/k-of 1000 500) (nov/k-of 3000 500)
+                           (nov/k-of 2000 10000) (nov/k-of 3 1000000)])
+        "k = max(1, round half up of L x p), at most L; 0 at p = 0")
+    (is (= [["a" "x"] ["b" 0] ["b" 2] ["b" 5]] (nov/slots {"b" [1 "ab" "abcdef" true nil 2.5] "a" {"x" 3}}))
+        "integers, floats and strings of 6+ bytes, keys sorted; not keys, short strings, bools or nulls"))
+  (testing "fresh leaves"
+    (is (= "~AAGWZLT" (nov/fresh-leaf "abcdefgh" 3 5)) "a string of the same length, ~ and capitals")
+    (is (= 1099514773509 (nov/fresh-leaf 7 3 5)) "an integer from 2^40")
+    (is (= (raw/leaf-size 0.25) (raw/leaf-size (nov/fresh-leaf 0.25 3 5))) "a float with a fraction, an f64"))
+  (doseq [fx (filter #(perf/realistic? (:name %)) (perf/fixtures :smoke))
+          :let [x ((:plain fx))]]
+    (testing (:name fx)
+      (doseq [opts [{:seed 1 :k 1} {:seed 2 :p-ppm 250000} {:seed 3 :p-ppm 500000 :locality :clustered}
+                    {:seed 4 :p-ppm 1000000}]
+              :let [d (nov/derive-novel x opts)]]
+        (is (pos? (:k d)) (str opts ": something replaced"))
+        (is (= [] (nov/check-novelty x (:plain' d) d)) (str opts ": novelty is exactly known")))
+      (let [d (nov/derive-novel x {:seed 2 :p-ppm 250000})]
+        (is (= d (nov/derive-novel x {:seed 2 :p-ppm 250000})) "the same seed, the same edits")
+        (is (= (count (nov/slots x)) (count (nov/slots (:plain' d)))) "the shape is unchanged"))
+      (let [d (nov/derive-novel x {:seed 3 :p-ppm 500000 :locality :clustered})
+            ss (nov/slots x)
+            i (first (keep-indexed (fn [j sl] (when (= sl (first (:slots d))) j)) ss))]
+        (is (= (:slots d) (subvec ss i (+ i (:k d)))) "clustered: adjacent slots"))
+      (let [ops ((:stream fx))]
+        (is (= (:stream-ops (:smoke perf/sizes)) (count ops)) "one version per operation")
+        (is (apply distinct? (map :slot ops)) "each operation a slot of its own")
+        (is (every? true? (map (fn [a b] (= [] (nov/check-novelty (:plain a) (:plain b)
+                                                                   {:novel [(get-in (:plain b) (:slot b))] :k 1
+                                                                    :raw-novel (:raw-novel b)})))
+                               (cons {:plain x} ops) ops))
+            "every operation: one fresh leaf, exactly known")))))
+
+(defn- syncs-every-edit
+  "The realistic fixture `nm` over the wire (smoke): a cold read costs at
+   least raw, the re-sync is one scattered edit, and the stream syncs after
+   every operation, each a transfer of at least H, against the raw of that
+   operation's fresh leaf. The row is pinned in perf_golden.cljc
+   (`wire-realistic`), the same on the JVM and nbb. One check per fixture:
+   each is nine small transfers (cold, re-sync, p = 0, cold changed, and the
+   stream's cold read and two operations)."
+  [nm]
+  (let [rows (perf/wire-rows :smoke [nm])
+        {:keys [cold resync stream h raw-bytes-novel]} (first rows)]
+    (is (= [nm] (mapv :fixture rows)) "the fixture asked for")
+    (is (every? :done? [cold resync stream]) "every transfer finished")
+    (is (<= (:raw-bytes cold) (:bytes cold)) "a cold read costs at least raw")
+    (is (= raw-bytes-novel (:raw-bytes resync)) "the re-sync is against the one edit")
+    (is (= (:stream-ops (:smoke perf/sizes)) (:ops stream)) "a sync per operation")
+    (is (<= (* (:ops stream) h) (:bytes stream)) "each at least H")
+    (is (= (:raw-bytes stream)
+           (reduce + 0 (map :raw-novel ((:stream (first (filter #(= nm (:name %)) (perf/fixtures :smoke))))))))
+        "against the raw of every operation's fresh leaf")
+    (is (= (raw/ovh-bp (:bytes stream) (:raw-bytes stream)) (:ovh-bp stream)) "overhead of the sums")
+    (let [want (filterv #(= nm (:fixture %)) golden/wire-realistic)
+          got (perf/comparable rows)]
+      (is (= want got) (str "the row pinned in perf_golden.cljc (the same on the JVM and nbb): "
+                            (pr-str (take 2 (data/diff want got))))))))
+
+;; JUSTIFICATION for the time (rule: a check over about 1.5 s needs one): each
+;; of these four is nine small transfers (`syncs-every-edit`), about 0.2 s each
+;; on nbb whatever the size, so 1.4 to 2 s (0.1 s on the JVM); one check per
+;; fixture keeps each under the 3 s cap.
+(defn records-sync-every-edit [_] (syncs-every-edit "records"))
+(defn text-document-syncs-every-edit [_] (syncs-every-edit "text-document"))
+(defn time-series-syncs-every-edit [_] (syncs-every-edit "time-series"))
+(defn nested-config-syncs-every-edit [_] (syncs-every-edit "nested-config"))
+
+(defn worst-rows-are-the-headline
+  "The headline of a run is the worst measure of each fixture that is not an
+   edge fixture: the highest overhead among storage's memory row, its edit
+   and its stream (not the disk backends), or among the wire's cold read,
+   re-sync, cold read of the change and stream."
+  [_]
+  (let [storage [{:fixture "a" :backend "mem" :raw-bytes 10 :bytes 20 :excess 10 :ovh-bp 10000
+                  :edit {:raw-bytes 1 :bytes 50 :excess 49 :ovh-bp 490000}
+                  :stream {:raw-bytes 4 :bytes 100 :excess 96 :ovh-bp 240000 :ops 4}}
+                 {:fixture "a" :backend "file" :raw-bytes 10 :bytes 20 :ovh-bp 10000 :disk-ovh-bp 9990000}
+                 {:fixture "zero-blob" :backend "mem" :raw-bytes 10 :bytes 900 :ovh-bp 890000}
+                 {:fixture "b" :backend "mem" :raw-bytes 10 :bytes 30 :excess 20 :ovh-bp 20000
+                  :stream {:raw-bytes 2 :bytes 100 :excess 98 :ovh-bp 490000 :ops 2}}]
+        wire [{:fixture "b" :cold {:raw-bytes 5 :bytes 6 :excess 1 :ovh-bp 2000}
+               :resync {:raw-bytes 1 :bytes 4 :excess 3 :ovh-bp 30000}
+               :cold-changed {:raw-bytes 5 :bytes 6 :excess 1 :ovh-bp 2000}
+               :stream {:raw-bytes 4 :bytes 20 :excess 16 :ovh-bp 40000 :ops 4}}]]
+    (is (= [{:fixture "a" :phase "edit" :raw-bytes 1 :bytes 50 :excess 49 :ovh-bp 490000}
+            {:fixture "b" :phase "stream" :raw-bytes 2 :bytes 100 :excess 98 :ovh-bp 490000 :ops 2}]
+           (perf/worst-rows :storage storage))
+        "storage: the memory row and its edit and stream; disk and edge fixtures left out")
+    (is (= [{:fixture "b" :phase "stream" :raw-bytes 4 :bytes 20 :excess 16 :ovh-bp 40000 :ops 4}]
+           (perf/worst-rows :wire wire))
+        "wire: the worst of the four phases")
+    (is (str/includes? (run/worst-table (perf/worst-rows :storage storage)) "stream x2") "printed with its count")))
+
 (defn dedup-wins-on-the-edge-fixtures
   "The 64 KiB zero blob is 16 identical pages that Dacite stores and sends once:
    its overhead is negative against the leaf-only raw (65,638 bytes), and is
@@ -262,6 +397,9 @@
     (is (= "edge" (run/flag "repeated-subvalues" 500)) "an edge fixture is never a target")
     (is (= "!" (run/flag "small-map" 20000)) "a target is flagged by its overhead")))
 
+;; JUSTIFICATION for the time (rule: a check over about 1.5 s needs one): every
+;; smoke fixture (twelve) on every backend, with the edit and the stream in
+;; memory, takes about 1.9 s on nbb.
 (defn storage-measures-every-fixture-on-every-backend
   [_]
   (let [rows (perf/storage-rows :smoke)
@@ -286,6 +424,15 @@
                                        (pr-str (take 2 (data/diff golden/storage got))))))
     (is (every? #(some? (:disk-bytes %)) (remove #(= "mem" (:backend %)) measured))
         "a disk backend has a size on disk")
+    (let [mem (filter #(= "mem" (:backend %)) measured)]
+      (is (every? (fn [{:keys [edit]}] (and (pos? (:bytes edit)) (pos? (:raw-bytes edit))
+                                            (= (raw/ovh-bp (:bytes edit) (:raw-bytes edit)) (:ovh-bp edit))))
+                  mem)
+          "in memory, what the change adds is measured against what is novel in it")
+      (is (= (filter perf/realistic? names) (map :fixture (filter :stream mem)))
+          "and a realistic fixture's stream too")
+      (is (not-any? #(or (:edit %) (:stream %)) (remove #(= "mem" (:backend %)) measured))
+          "once: the stored bytes are the same on every backend"))
     (doseq [fx names]
       (testing fx
         (let [by (fn [be] (first (filter #(and (= fx (:fixture %)) (= be (:backend %))) measured)))]
@@ -340,12 +487,16 @@
     (is (str/includes? text "storage baseline") "the storage table is printed")
     (is (str/includes? text "wire baseline") "the wire table is printed")
     (testing "alignment"
-      (is (= 2 (count (filter #(str/starts-with? % "fixture") (mapcat identity tables)))) "two headers")
+      (is (= 4 (count (filter #(str/starts-with? % "fixture") (mapcat identity tables))))
+          "four headers: each baseline and its worst rows")
       (doseq [t tables
               :let [body (filter #(and (not (str/blank? %)) (not (str/starts-with? % "skipped"))
                                        (not (str/starts-with? % "saved")) (not (str/starts-with? % "("))
                                        (not (str/starts-with? % "raw ="))
-                                       (not (str/starts-with? % "H =")))
+                                       (not (str/starts-with? % "H ="))
+                                       (not (str/starts-with? % "edit:"))
+                                       (not (str/starts-with? % "resync:"))
+                                       (not (str/starts-with? % "The worst")))
                                  (rest t))]
               :when (seq body)]
         (is (= 1 (count (set (map count body)))) "every row is as wide as the header")))
@@ -368,6 +519,13 @@
    "raw-is-below-bytes-except-on-edge-fixtures" raw-is-below-bytes-except-on-edge-fixtures
    "string-vector-is-above-raw" string-vector-is-above-raw
    "mixed-and-bool-vectors-stay-above-raw" mixed-and-bool-vectors-stay-above-raw
+   "realistic-fixtures-are-portable" realistic-fixtures-are-portable
+   "novelty-is-exactly-known" novelty-is-exactly-known
+   "records-sync-every-edit" records-sync-every-edit
+   "text-document-syncs-every-edit" text-document-syncs-every-edit
+   "time-series-syncs-every-edit" time-series-syncs-every-edit
+   "nested-config-syncs-every-edit" nested-config-syncs-every-edit
+   "worst-rows-are-the-headline" worst-rows-are-the-headline
    "dedup-wins-on-the-edge-fixtures" dedup-wins-on-the-edge-fixtures
    "storage-measures-every-fixture-on-every-backend" storage-measures-every-fixture-on-every-backend
    "wire-resync-moves-less-than-a-cold-read" wire-resync-moves-less-than-a-cold-read
