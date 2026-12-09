@@ -52,9 +52,9 @@ values on every host and every run):
 | `blob-vector` | 500 distinct 3-byte blobs | `assoc` the middle element with another 3-byte blob |
 | `repeated-subvalues` (edge) | a vector of 600 items drawn from 5 distinct maps | `conj` one more item |
 | `records` | 100 log records, each a map of 8 fields (id, timestamp, level, service, message, a latency float, status, an ok bool) | one scattered leaf replaced by a fresh one |
-| `text-document` | 300 lines of 30 to 80 characters (every eighth empty), a vector of strings | the same |
+| `text-document` | 300 lines of 30 to 80 characters (every eighth empty), a vector of strings drawn from a 40-word vocabulary (so words repeat more than in real prose; fine for raw, which does not dedup) | the same |
 | `time-series` | a metric: names, a start, a step and 2,000 floats (a seeded random walk) in one vector | the same |
-| `nested-config` | an application config: server and logging sections, 8 feature flags, 24 services (nested maps, vectors of ports and tags) | the same |
+| `nested-config` | an application config: server and logging sections, 8 feature flags, 24 services (nested maps, vectors of ports and tags; smoke: 1 service, so the smoke rows cover the services subtree) | the same |
 
 **Realistic fixtures** (`perf/realistic-fixtures`) are the targets (spec
 revision e). Their text is lowercase ASCII and their floats have a fraction, so
@@ -412,7 +412,10 @@ Reading it:
   scattered edits touch different leaf pages and their parents each time.
 * **Per sync, a stream costs about one edit**: records 4,189 bytes a sync on
   the wire (one edit: 4,208), text 4,734 (6,612), time series 5,931 (4,882),
-  config 2,501 (3,134). 64 syncs cost 10 to 20 times a cold read (records
+  config 2,501 (3,134). The time series is the exception: its stream costs
+  more per sync (5,931 B) than its single resync (4,882 B), plausibly because
+  the stream's edits land on different pages and change floats with different
+  digits, and the stream is the time series's worst row. 64 syncs cost 10 to 20 times a cold read (records
   268 KB against 27 KB; time series 380 KB against 19 KB). Stored, a stream adds
   2.9 to 5.5 KB a version.
 * **Cold sends of realistic data**: text 10.4% on the wire (14.4% stored), time

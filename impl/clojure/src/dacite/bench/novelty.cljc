@@ -42,13 +42,27 @@
          (or (= "i64" t) (= "f64" t)
              (and (= "string" t) (>= (utf8-len x) 6))))))
 
+(defn- key-rank [k] (cond (keyword? k) 0 (string? k) 1 :else 2))
+
+(defn- compare-keys
+  "Map keys of any type in a fixed order: keywords, then strings, then other
+   keys; within a type the natural order, or `pr-str` order when the natural
+   order would throw (mixed types)."
+  [a b]
+  (let [ra (key-rank a) rb (key-rank b)]
+    (if (not= ra rb)
+      (compare ra rb)
+      (try (compare a b)
+           (catch #?(:clj Exception :cljs :default) _ (compare (pr-str a) (pr-str b)))))))
+
 (defn slots
   "Paths (as for `get-in`) of the eligible leaves of plain data `x`, in a fixed
    order: depth first, map keys sorted, vector indexes ascending. A map key is
-   never a slot."
+   never a slot. Map keys are ordered by type, then by their natural order, so
+   a map with mixed key types (strings and integers) does not throw."
   [x]
   (letfn [(walk [path y]
-            (cond (map? y) (mapcat (fn [k] (walk (conj path k) (get y k))) (sort (keys y)))
+            (cond (map? y) (mapcat (fn [k] (walk (conj path k) (get y k))) (sort compare-keys (keys y)))
                   (vector? y) (mapcat (fn [i] (walk (conj path i) (nth y i))) (range (count y)))
                   (eligible? y) [path]
                   :else []))]

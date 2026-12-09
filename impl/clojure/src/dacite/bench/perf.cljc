@@ -125,7 +125,7 @@
   {:full {:map-keys 12 :depth 60 :vec-len 2000 :blob-len 65536 :items 600 :str-vec-len 500 :blob-vec-len 500
           :records 100 :lines 300 :series-len 2000 :services 24 :flags 8 :stream-ops 64}
    :smoke {:map-keys 3 :depth 4 :vec-len 20 :blob-len 6000 :items 12 :str-vec-len 20 :blob-vec-len 20
-           :records 2 :lines 4 :series-len 12 :services 0 :flags 2 :stream-ops 2}})
+           :records 2 :lines 4 :series-len 12 :services 1 :flags 2 :stream-ops 2}})
 
 ;; Plain data
 
@@ -553,17 +553,23 @@
 
 (defn storage-rows
   "Storage rows for the fixtures of `scale` (those matching `only`, see
-   `select-fixtures`) on every backend this host can run. A backend that fails
-   to open gives `{:skipped reason}` rows."
+   `select-fixtures`) on every backend this host can run, or only on the
+   backends named in `backend-names`. Unless `novelty?` is false, the memory
+   rows also carry the edit and stream measures (`storage-novelty`). A backend that fails to open gives
+   `{:skipped reason}` rows."
   ([scale] (storage-rows scale nil))
-  ([scale only]
+  ([scale only] (storage-rows scale only nil))
+  ([scale only backend-names] (storage-rows scale only backend-names true))
+  ([scale only backend-names novelty?]
    (let [base (tmp-dir "dacite-bench-")
-         bes (backends)]
+         bes (if backend-names
+               (filterv #(contains? (set backend-names) (:name %)) (backends))
+               (backends))]
      (try
        (vec (for [be bes
                   fx (select-fixtures scale only)
                   :let [dir (str base "/" (:name be) "-" (:name fx))]
-                  :let [row (try (with-novelty fx (storage-row fx be dir))
+                  :let [row (try (cond-> (storage-row fx be dir) novelty? (->> (with-novelty fx)))
                                  (catch #?(:clj Throwable :cljs :default) e
                                    {:fixture (:name fx) :backend (:name be)
                                     :skipped (str (or (ex-message e) e))}))]]
@@ -694,6 +700,96 @@
      :saved-bp (when (pos? (:bytes cold-changed))
                  (- 10000 (quot (+ (* 20000 (:bytes resync)) (:bytes cold-changed))
                                 (* 2 (:bytes cold-changed)))))}))
+
+(defn- copy-entries!
+  "Copy every entry reachable from `root` in memory store `src` into memory
+   store `dst` (a client that holds the value without a transfer)."
+  [src dst root]
+  (doseq [hex (gc/mark-reachable src root)]
+    (store/await (store/s-put dst (store/hex->hash hex) (store/await (store/s-get src (store/hex->hash hex)))))))
+
+(defn wire-cold-row
+  "The cold read of realistic fixture `nm` (smoke) over the wire, as
+   `{:fixture :cold}`: the `:cold` of `wire-row`."
+  [nm]
+  (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
+        src (store/mem-store)
+        plain ((:plain fx))
+        x (v/hash (->value src plain))
+        net (peer-net src (store/mem-store))
+        m (transfer! net x)
+        raw (raw/raw-size plain)]
+    {:fixture nm
+     :entries (count (gc/mark-reachable src x))
+     :raw-bytes raw
+     :cold (assoc m :raw-bytes raw :excess (raw/excess (:bytes m) raw) :ovh-bp (raw/ovh-bp (:bytes m) raw))}))
+
+(defn wire-resync-preload-row
+  "The re-sync of realistic fixture `nm` (smoke), from a client whose store
+   already holds the value (its entries are copied in, and asking for the held
+   root costs nothing, as the p = 0 request of `wire-row` checks): `{:fixture
+   :resync :p0-bytes}`. For the realistic fixtures this equals the `:resync` of
+   `wire-row`, which reads the value cold first (not for the blob fixtures,
+   where dedup across the two transfers differs)."
+  [nm]
+  (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
+        src (store/mem-store)
+        plain ((:plain fx))
+        plain' ((:plain-changed fx))
+        x (v/hash (->value src plain))
+        x' (v/hash (->value src plain'))
+        dst (store/mem-store)
+        _ (copy-entries! src dst x)
+        net (peer-net src dst)
+        p0 (transfer! net x)
+        m (transfer! net x')
+        raw-novel (raw/novel-size plain plain')]
+    {:fixture nm
+     :entries-changed (count (gc/mark-reachable src x'))
+     :raw-bytes-changed (raw/raw-size plain')
+     :raw-bytes-novel raw-novel
+     :p0-bytes (:bytes p0)
+     :resync (assoc m :raw-bytes raw-novel :excess (raw/excess (:bytes m) raw-novel)
+                    :ovh-bp (raw/ovh-bp (:bytes m) raw-novel))}))
+
+(defn wire-cold-changed-row
+  "A cold read of the changed value of realistic fixture `nm` (smoke) into an
+   empty client, as `{:fixture :cold-changed}`: the `:cold-changed` of `wire-row`."
+  [nm]
+  (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
+        src (store/mem-store)
+        plain' ((:plain-changed fx))
+        x' (v/hash (->value src plain'))
+        m (transfer! (peer-net src (store/mem-store)) x')
+        raw' (raw/raw-size plain')]
+    {:fixture nm
+     :cold-changed (assoc m :raw-bytes raw' :excess (raw/excess (:bytes m) raw')
+                          :ovh-bp (raw/ovh-bp (:bytes m) raw'))}))
+
+(defn wire-stream-op
+  "Operation `i` (from 0) of the stream of realistic fixture `nm` (smoke) over
+   the wire: a client whose store holds the version before the operation (its
+   entries are copied in) syncs to the version after it. The stream of
+   `wire-row` is the sum of these operations (`stream-totals`)."
+  [nm i]
+  (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
+        src (store/mem-store)
+        ops ((:stream fx))
+        before (if (zero? i) (->value src ((:plain fx))) (->value src (:plain (nth ops (dec i)))))
+        op (nth ops i)
+        after (next-version src before op)
+        dst (store/mem-store)
+        _ (copy-entries! src dst (v/hash before))
+        net (peer-net src dst)
+        _ (transfer! net (v/hash before))]
+    (assoc (transfer! net (v/hash after)) :raw-bytes (:raw-novel op))))
+
+(defn stream-sum
+  "The stream measure (`:stream` of `wire-row`) from its per-operation
+   measures `steps` (`wire-stream-op`)."
+  [steps]
+  (assoc (stream-totals steps [:msgs :bytes :resp-msgs :resp-bytes :entries :stored-bytes :ms])
+         :done? (every? :done? steps)))
 
 (defn wire-rows
   "Wire rows for the fixtures of `scale` (those matching `only`). Every row
