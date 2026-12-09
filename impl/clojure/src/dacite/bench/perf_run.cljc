@@ -32,7 +32,6 @@
     (let [s (str (long n))]
       (str/replace s #"\B(?=(\d{3})+(?!\d))" ","))))
 
-(defn- fmt-pct [x] (if (nil? x) "-" (str (/ (Math/round (* 10.0 x)) 10.0) "%")))
 
 (defn table
   "Aligned text for `rows` (vectors of strings) under `header`. The first
@@ -50,30 +49,36 @@
                             (str/join "  " (map (fn [w] (apply str (repeat w "-"))) widths))]
                            (map line rows)))))
 
-(defn- fmt-ovh
-  "An overhead percentage: one decimal under 1000%, whole above."
-  [x]
-  (cond (nil? x) "-"
-        (< (Math/abs (double x)) 1000) (str (/ (Math/round (* 10.0 x)) 10.0) "%")
-        :else (str (fmt-int (Math/round (double x))) "%")))
+(defn fmt-bp
+  "Basis points (100 = 1%) as a percentage, integer arithmetic only: one
+   decimal under 1000%, whole above (half away from zero)."
+  [bp]
+  (if (nil? bp)
+    "-"
+    (let [a (if (neg? bp) (- bp) bp)
+          sign (if (neg? bp) "-" "")]
+      (if (< a 100000)
+        (let [t (quot (+ a 5) 10)]
+          (str sign (quot t 10) "." (mod t 10) "%"))
+        (str sign (fmt-int (quot (+ a 50) 100)) "%")))))
 
 (def legend
   "What the overhead columns and the flag mean."
-  (str "ovh% = (stored or sent - raw) / raw, raw being the plain data as compact EDN"
-       " (resync: only the data that changed). flag: ! over 100%, ok under 10%."
+  (str "raw = the distinct leaf values in payload bytes (resync: only what is novel to the client)."
+       " excess = bytes - raw; ovh% = excess / raw. flag: ! over 100%, ok under 10%."
        " See docs/design/perf-baseline.md."))
 
 (defn storage-table [rows]
   (str
-   (table ["fixture" "backend" "entries" "raw-bytes" "bytes" "ovh%" "disk-bytes" "disk-ovh%" "flag"
+   (table ["fixture" "backend" "entries" "raw-bytes" "bytes" "excess" "ovh%" "disk-bytes" "disk-ovh%" "flag"
            "build-ms" "write-ms" "read-ms"]
           (for [r rows]
             (if (:skipped r)
-              [(:fixture r) (:backend r) "skipped" "-" "-" "-" "-" "-" "" "-" "-" "-"]
+              [(:fixture r) (:backend r) "skipped" "-" "-" "-" "-" "-" "-" "" "-" "-" "-"]
               [(:fixture r) (:backend r) (fmt-int (:entries r)) (fmt-int (:raw-bytes r))
-               (fmt-int (:bytes r)) (fmt-ovh (:overhead-pct r))
-               (fmt-int (:disk-bytes r)) (fmt-ovh (:disk-overhead-pct r))
-               (perf/overhead-flag (:overhead-pct r) (:disk-overhead-pct r))
+               (fmt-int (:bytes r)) (fmt-int (:excess r)) (fmt-bp (:ovh-bp r))
+               (fmt-int (:disk-bytes r)) (fmt-bp (:disk-ovh-bp r))
+               (perf/overhead-flag (:ovh-bp r) (:disk-ovh-bp r))
                (fmt-ms (:build-ms r)) (fmt-ms (:write-ms r)) (fmt-ms (:read-ms r))]))
           2)
    (apply str (for [[be reason] (distinct (keep (fn [r] (when (:skipped r) [(:backend r) (:skipped r)])) rows))]
@@ -82,17 +87,21 @@
 
 (defn wire-table [rows]
   (str
-   (table ["fixture" "phase" "entries" "stored-bytes" "msgs" "raw-bytes" "bytes" "ovh%" "flag"
+   (table ["fixture" "phase" "entries" "stored-bytes" "msgs" "raw-bytes" "bytes" "excess" "ovh%" "flag"
            "resp-bytes" "ms" "saved vs cold-changed"]
           (for [r rows
                 phase [:cold :resync :cold-changed]
                 :let [x (get r phase)]]
             [(:fixture r) (name phase) (fmt-int (:entries x)) (fmt-int (:stored-bytes x)) (fmt-int (:msgs x))
-             (fmt-int (:raw-bytes x)) (fmt-int (:bytes x)) (fmt-ovh (:overhead-pct x))
-             (perf/overhead-flag (:overhead-pct x))
+             (fmt-int (:raw-bytes x)) (fmt-int (:bytes x)) (fmt-int (:excess x)) (fmt-bp (:ovh-bp x))
+             (perf/overhead-flag (:ovh-bp x))
              (fmt-int (:resp-bytes x)) (fmt-ms (:ms x))
-             (if (= phase :resync) (fmt-pct (:saved-pct r)) "")])
+             (if (= phase :resync) (fmt-bp (:saved-bp r)) "")])
           2)
+   (when-let [r (first rows)]
+     (str "\nH = " (fmt-int (:h r)) " B (the smallest cold read, [0]; hellos excluded)."
+          " Asking again for a held root (p = 0): "
+          (str/join ", " (distinct (map #(fmt-int (:p0-bytes %)) rows))) " B."))
    "\n" legend))
 
 ;; -----------------------------------------------------------------------------

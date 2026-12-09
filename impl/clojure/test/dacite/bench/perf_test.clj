@@ -17,8 +17,14 @@
 (deftest fixtures-are-deterministic
   (run-check "fixtures-are-deterministic"))
 
-(deftest overhead-is-measured-against-the-raw-payload
-  (run-check "overhead-is-measured-against-the-raw-payload"))
+(deftest raw-counts-distinct-leaf-values
+  (run-check "raw-counts-distinct-leaf-values"))
+
+(deftest leaf-sizes-match-the-encoder
+  (run-check "leaf-sizes-match-the-encoder"))
+
+(deftest raw-is-the-same-on-every-host
+  (run-check "raw-is-the-same-on-every-host"))
 
 (deftest storage-measures-every-fixture-on-every-backend
   (run-check "storage-measures-every-fixture-on-every-backend"))
