@@ -242,51 +242,69 @@ the peer tests; no WebRTC), on a simulated clock. Three transfers per fixture:
 
 Under the table: `H` and the p = 0 bytes (above).
 
-## Headline: the worst row per fixture (base d3dbcc8, one run each)
+## Headline: cold ovh% and bytes per edit, per fixture (one JVM run each)
 
-The exercise minimizes **worst cases** (spec revision e): the headline of each
-fixture is its worst row, the one with the highest `ovh%` among the cold sends,
-the scattered single edit and the sync-every-operation stream. Edge fixtures are
-left out. Every run prints these two tables under the full ones
-(`perf/worst-rows`) and saves them in the EDN file (`:worst`). Storage counts
-the memory row and its `edit` and `stream` (stored bytes; disk sizes vary by
-host and are not in the headline). JVM and nbb rows, and the worst rows, are
-identical but for the times and the file store's disk bytes (compared from the
-saved EDN files; at smoke scale the checks enforce it against
-`dacite.bench.perf-golden`).
+Jonathan's decision on the review's P2-1: "worst = highest ovh%" always picked
+the tiniest edit, so the headline of each fixture now shows two numbers:
 
-Storage, worst rows:
+* **cold ovh%**: the overhead of its cold send (storage: the memory row; wire:
+  the cold read), the bulk case.
+* **bytes per edit**, as **mean / max**: the mean is the total bytes over the
+  total edits, and the max is the largest bytes of one edit, across its `edit`
+  (storage) or `resync` (wire) and its stream (a stream's per-operation
+  maximum is `:max-op-bytes`).
 
-```
-fixture          worst phase  raw-bytes    bytes   excess      ovh%
----------------  -----------  ---------  -------  -------  --------
-small-map        edit                12      978      966    8,050%
-deep-nested-map  edit                14   32,914   32,900  235,000%
-large-vector     edit                 9    6,416    6,407   71,189%
-large-blob       edit                 6    6,714    6,708  111,800%
-string-vector    edit                11    3,943    3,932   35,745%
-blob-vector      edit                 8    3,939    3,931   49,138%
-records          edit                 9    4,325    4,316   47,956%
-text-document    edit                60    6,330    6,270   10,450%
-time-series      stream x64         576  352,204  351,628   61,047%
-nested-config    edit                 9    3,237    3,228   35,867%
-```
+The wire headline also shows **packets per edit**, `ceil(bytes per edit /
+payload)`, for Dacite and for raw side by side (mean / max). The payload is
+configurable with `--payload BYTES` and defaults to 1,200 B (WebRTC data
+channels). **Target: a single-value edit fits in one packet.** Today no
+realistic fixture meets it on the wire: one edit takes 3 to 7 packets, where
+raw's novel bytes fit in one.
 
-Wire, worst rows:
+Edge fixtures are left out. Every run prints these two tables under the full
+per-row tables (`perf/headline-rows`) and saves them in the EDN file
+(`:headline`). Storage counts the memory row and its `edit` and `stream`
+(stored bytes; disk sizes vary by host and are not in the headline). JVM and
+nbb rows, and the headline, are identical but for the times and the file
+store's disk bytes (compared from the saved EDN files; at smoke scale the
+checks enforce the rows against `dacite.bench.perf-golden`).
+
+Storage, headline:
 
 ```
-fixture          worst phase  raw-bytes    bytes   excess      ovh%
----------------  -----------  ---------  -------  -------  --------
-small-map        resync              12      548      536    4,467%
-deep-nested-map  resync              14    3,600    3,586   25,614%
-large-vector     resync               9    6,698    6,689   74,322%
-large-blob       resync               6    7,138    7,132  118,867%
-string-vector    resync              11    3,791    3,780   34,364%
-blob-vector      resync               8    3,787    3,779   47,238%
-records          resync               9    4,208    4,199   46,656%
-text-document    resync              60    6,612    6,552   10,920%
-time-series      stream x64         576  379,584  379,008   65,800%
-nested-config    resync               9    3,134    3,125   34,722%
+== storage headline ==
+fixture          cold ovh%  bytes/edit mean / max
+---------------  ---------  ---------------------
+small-map           2,773%              978 / 978
+deep-nested-map     2,434%        32,914 / 32,914
+large-vector         11.4%          6,416 / 6,416
+large-blob            5.5%          6,714 / 6,714
+string-vector        21.0%          3,943 / 3,943
+blob-vector          21.0%          3,939 / 3,939
+records             887.4%          4,388 / 4,569
+text-document        14.4%          4,474 / 6,330
+time-series          35.2%          5,485 / 7,236
+nested-config       1,164%          2,873 / 3,389
+Per fixture: the overhead of its cold send, and the bytes per edit (mean and max across its edit and its stream). Edge fixtures excluded.
+```
+
+Wire, headline:
+
+```
+== wire headline ==
+fixture          cold ovh%  bytes/edit mean / max  packets/edit mean / max (1,200 B)  raw packets/edit mean / max
+---------------  ---------  ---------------------  ---------------------------------  ---------------------------
+small-map           106.4%              548 / 548                              1 / 1                        1 / 1
+deep-nested-map      19.3%          3,600 / 3,600                              3 / 3                        1 / 1
+large-vector          9.3%          6,698 / 6,698                              6 / 6                        1 / 1
+large-blob            6.7%          7,138 / 7,138                              6 / 6                        1 / 1
+string-vector         8.0%          3,791 / 3,791                              4 / 4                        1 / 1
+blob-vector           8.0%          3,787 / 3,787                              4 / 4                        1 / 1
+records              45.4%          4,190 / 4,214                              4 / 4                        1 / 1
+text-document        10.4%          4,763 / 6,612                              4 / 6                        1 / 1
+time-series          16.6%          5,915 / 7,666                              5 / 7                        1 / 1
+nested-config        32.6%          2,511 / 3,536                              3 / 3                        1 / 1
+Per fixture: the overhead of its cold send, and the bytes per edit (mean and max across its re-sync and its stream). Packets per edit = ceil(bytes per edit / 1,200 B), for Dacite and for raw. Target: a single-value edit fits in one packet. Edge fixtures excluded.
 ```
 
 The realistic fixtures are the targets; the others are kept for history.

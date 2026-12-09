@@ -129,16 +129,31 @@
    " scattered edits, a sync after each (sums)."
    "\n" legend))
 
-(defn worst-table
-  "The headline rows (`perf/worst-rows`): per target fixture, its worst
-   measure."
-  [worst]
-  (str (table ["fixture" "worst phase" "raw-bytes" "bytes" "excess" "ovh%"]
-              (for [w worst]
-                [(:fixture w) (phase-name (:phase w) w) (fmt-int (:raw-bytes w)) (fmt-int (:bytes w))
-                 (fmt-int (:excess w)) (fmt-bp (:ovh-bp w))])
-              2)
-       "\nThe worst row of each fixture (highest ovh%); edge fixtures excluded."))
+(defn- fmt-pair [a b] (str (fmt-int a) " / " (fmt-int b)))
+
+(defn headline-table
+  "The headline (`perf/headline-rows`): per target fixture, the cold ovh% and
+   the bytes per edit (mean / max). Wire adds packets per edit
+   (ceil(bytes / payload), `payload` bytes per packet) for Dacite and for raw,
+   side by side, mean / max."
+  ([kind headline] (headline-table kind headline perf/default-payload))
+  ([kind headline payload]
+   (let [wire? (= kind :wire)
+         header (cond-> ["fixture" "cold ovh%" "bytes/edit mean / max"]
+                  wire? (into [(str "packets/edit mean / max (" (fmt-int payload) " B)")
+                               "raw packets/edit mean / max"]))
+         rows (for [h headline]
+                (cond-> [(:fixture h) (fmt-bp (:cold-ovh-bp h))
+                         (fmt-pair (:bytes-per-edit h) (:max-bytes-per-edit h))]
+                  wire? (conj (fmt-pair (:packets-per-edit h) (:max-packets-per-edit h))
+                              (fmt-pair (:raw-packets-per-edit h) (:raw-max-packets-per-edit h)))))]
+     (str (table header rows 1)
+          "\nPer fixture: the overhead of its cold send, and the bytes per edit (mean and max across its "
+          (if wire? "re-sync" "edit") " and its stream)."
+          (when wire?
+            (str " Packets per edit = ceil(bytes per edit / " (fmt-int payload)
+                 " B), for Dacite and for raw. Target: a single-value edit fits in one packet."))
+          " Edge fixtures excluded."))))
 
 ;; -----------------------------------------------------------------------------
 ;; Host facts, files
@@ -216,14 +231,16 @@
           "--only" (recur (assoc m :only (str/split (first more) #",")) (next more))
           "--out" (recur (assoc m :out (first more)) (next more))
           "--no-save" (recur (assoc m :save? false) more)
+          "--payload" (recur (assoc m :payload (parse-long (first more))) (next more))
           "--" (recur m more)
           ("storage" "wire" "all") (recur (assoc m :what (keyword a)) more)
           (throw (ex-info (str "unknown argument: " a) {:arg a})))))))
 
 (defn run-bench!
   "Run what `opts` asks for. Returns `{kind result}`, one entry per kind run (with `:saved`, the file, when saved)."
-  [{:keys [what scale only out save?]}]
-  (let [info (host-info)
+  [{:keys [what scale only out save? payload]}]
+  (let [payload (or payload perf/default-payload)
+        info (host-info)
         sha (sh-out "git" "rev-parse" "HEAD")
         dirty? (some? (seq (sh-out "git" "status" "--porcelain")))
         dir (or out (str (repo-root) "/bench-results"))
@@ -236,15 +253,15 @@
           (for [kind kinds
                 :let [t0 (perf/now-ms)
                       rows (if (= kind :storage) (perf/storage-rows scale only) (perf/wire-rows scale only))
-                      worst (perf/worst-rows kind rows)
+                      headline (perf/headline-rows kind rows payload)
                       result {:kind kind :timestamp (iso-now) :git-sha sha :git-dirty? dirty?
                               :host info :scale scale :only (vec only) :sizes (get perf/sizes scale)
-                              :took-ms (long (- (perf/now-ms) t0)) :rows rows :worst worst}]]
+                              :took-ms (long (- (perf/now-ms) t0)) :rows rows :headline headline}]]
             (do
               (println (str "\n== " (name kind) " baseline (" (name (:host info)) ", " (:runtime info)
                             ", " (name scale) ", " (some-> sha (subs 0 7)) (when dirty? "+dirty") ") =="))
               (println (if (= kind :storage) (storage-table rows) (wire-table rows)))
-              (println (str "\n== " (name kind) " worst rows (headline) ==\n" (worst-table worst)))
+              (println (str "\n== " (name kind) " headline ==\n" (headline-table kind headline payload)))
               (println (str "(" (:took-ms result) " ms)"))
               [kind (if save?
                       (let [path (save! dir (name kind) result)]

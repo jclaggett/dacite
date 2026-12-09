@@ -50,7 +50,7 @@
    edits: storage adds `:edit` (what the changed value adds to a store holding
    the value) to every memory row and `:stream` (each version stored in turn)
    to theirs; wire adds `:stream` (a sync after every operation). The headline
-   of a run is each target fixture's worst measure (`worst-rows`).
+   of a run shows, per target fixture, its cold ovh% and its bytes per edit (`headline-rows`).
 
    Edge fixtures (`edge-fixtures`): `zero-blob` and `repeated-subvalues` repeat
    their data on purpose, which Dacite dedups and raw does not. They are sanity
@@ -314,8 +314,8 @@
 
 (def realistic-fixtures
   "Fixtures of realistic data (records, a text document, a time series, a
-   nested config): the targets. Their headline is their worst row
-   (`worst-rows`)."
+   nested config): the targets. Their headline is their cold ovh% and
+   their bytes per edit (`headline-rows`)."
   #{"records" "text-document" "time-series" "nested-config"})
 
 (defn- bytes-value? [x]
@@ -466,7 +466,8 @@
     (-> (measured (dissoc sums :raw-bytes) (:raw-bytes sums))
         (assoc :ops n
                :bytes-per-op (when (pos? n) (quot (+ (* 2 (:bytes sums)) n) (* 2 n)))
-               :max-op-bytes (reduce max 0 (map :bytes steps))))))
+               :max-op-bytes (reduce max 0 (map :bytes steps))
+               :max-raw-op-bytes (reduce max 0 (map :raw-bytes steps))))))
 
 (defn- next-version
   "The Dacite value after operation `op` (`nov/op-stream`) of value `x` in
@@ -811,32 +812,74 @@
                     (drop-t r) [:cold :resync :cold-changed :edit :stream])))
         (remove #(= "lmdb" (:backend %)) rows)))
 
-(defn- row-measures
-  "`[phase measure]` of storage or wire row `row` (`kind`): storage, the
-   memory row (stored bytes, the same on every backend; disk sizes are not
-   in the headline) and its `:edit` and `:stream`; wire, `:cold`, `:resync`,
-   `:cold-changed` and `:stream`."
-  [kind row]
-  (let [subs (fn [ks] (keep (fn [k] (when-let [m (get row k)] [(name k) m])) ks))]
-    (if (= kind :storage)
-      (when (and (= "mem" (:backend row)) (not (:skipped row)))
-        (cons ["cold" row] (subs [:edit :stream])))
-      (subs [:cold :resync :cold-changed :stream]))))
+(def default-payload
+  "Default packet payload in bytes (WebRTC data channels)."
+  1200)
 
-(defn worst-rows
-  "The headline: for each fixture of `rows` (storage or wire, `kind`) that is
-   not an edge fixture, in order, its worst measure, the highest `ovh-bp`
-   (ties: the first). `{:fixture :phase :raw-bytes :bytes :excess :ovh-bp}`,
-   with `:ops` for a stream."
-  [kind rows]
-  (vec (for [fixture (distinct (map :fixture rows))
-             :when (not (edge? fixture))
-             :let [ms (filter (fn [[_ m]] (:ovh-bp m))
-                              (mapcat #(row-measures kind %) (filter #(= fixture (:fixture %)) rows)))]
-             :when (seq ms)
-             :let [[phase m] (reduce (fn [a b] (if (> (:ovh-bp (second b)) (:ovh-bp (second a))) b a)) ms)]]
-         (cond-> (assoc (select-keys m [:raw-bytes :bytes :excess :ovh-bp]) :fixture fixture :phase phase)
-           (:ops m) (assoc :ops (:ops m))))))
+(defn packets
+  "Packets needed for `bytes` at `payload` bytes per packet: ceil(bytes / payload)."
+  [bytes payload]
+  (quot (+ bytes (dec payload)) payload))
+
+(defn- edit-measures
+  "The per-edit measures of fixture `fixture` in `rows` (`kind`): for each of
+   the edit (storage), re-sync (wire) and stream rows, `{:bytes :raw-bytes
+   :ops}`, where a single edit or re-sync is one operation and a stream has
+   its `:ops`."
+  [kind rows fixture]
+  (let [ks (if (= kind :storage) [:edit :stream] [:resync :stream])]
+    (vec (for [row rows
+               :when (and (= fixture (:fixture row))
+                          (or (= kind :wire) (and (= "mem" (:backend row)) (not (:skipped row)))))
+               k ks
+               :let [m (get row k)]
+               :when m]
+           {:bytes (:bytes m) :raw-bytes (:raw-bytes m) :ops (or (:ops m) 1)
+            :max-bytes (or (:max-op-bytes m) (:bytes m))
+            :max-raw-bytes (or (:max-raw-op-bytes m) (:raw-bytes m))}))))
+
+(defn- cold-measure
+  "The cold measure of fixture `fixture`: storage, its memory row; wire, `:cold`."
+  [kind rows fixture]
+  (let [row (first (filter #(and (= fixture (:fixture %))
+                                (or (= kind :wire) (and (= "mem" (:backend %)) (not (:skipped %)))))
+                           rows))]
+    (if (= kind :storage) row (:cold row))))
+
+(defn- round-div [a b] (quot (+ (* 2 a) b) (* 2 b)))
+
+(defn headline-rows
+  "The headline (Jonathan's P2-1 decision): for each fixture of `rows`
+   (storage or wire, `kind`) that is not an edge fixture, in order:
+   `:cold-ovh-bp`, the overhead of its cold send; `:bytes-per-edit` and
+   `:max-bytes-per-edit`, the mean (total bytes / total edits, rounded half up)
+   and the largest bytes per edit across its edit (storage) or re-sync (wire)
+   and its stream. Wire rows also carry packets per edit at `payload` bytes
+   per packet (`packets`): `:packets-per-edit` and `:max-packets-per-edit` for
+   Dacite, `:raw-packets-per-edit` and `:raw-max-packets-per-edit` for raw
+   (`:raw-bytes-per-edit`, `:raw-max-bytes-per-edit`)."
+  ([kind rows] (headline-rows kind rows default-payload))
+  ([kind rows payload]
+   (vec (for [fixture (distinct (map :fixture rows))
+              :when (not (edge? fixture))
+              :let [cold (cold-measure kind rows fixture)
+                    edits (edit-measures kind rows fixture)
+                    ops (reduce + 0 (map :ops edits))
+                    mean (fn [k] (when (pos? ops) (round-div (reduce + 0 (map k edits)) ops)))
+                    mx (fn [k] (when (seq edits) (apply max (map k edits))))]
+              :when (or cold (seq edits))]
+          (cond-> {:fixture fixture
+                   :cold-ovh-bp (:ovh-bp cold)
+                   :bytes-per-edit (mean :bytes)
+                   :max-bytes-per-edit (mx :max-bytes)}
+            (= kind :wire)
+            (assoc :payload payload
+                   :raw-bytes-per-edit (mean :raw-bytes)
+                   :raw-max-bytes-per-edit (mx :max-raw-bytes)
+                   :packets-per-edit (some-> (mean :bytes) (packets payload))
+                   :max-packets-per-edit (some-> (mx :max-bytes) (packets payload))
+                   :raw-packets-per-edit (some-> (mean :raw-bytes) (packets payload))
+                   :raw-max-packets-per-edit (some-> (mx :max-raw-bytes) (packets payload))))))))
 
 (defn parity-rows
   "The smoke rows the parity check pins (`dacite.bench.perf-golden`):

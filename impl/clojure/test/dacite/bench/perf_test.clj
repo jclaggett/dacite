@@ -104,8 +104,8 @@
 (deftest nested-config-stream-operation-2
   (run-check "nested-config-stream-operation-2"))
 
-(deftest worst-rows-are-the-headline
-  (run-check "worst-rows-are-the-headline"))
+(deftest headline-is-cold-overhead-and-bytes-per-edit
+  (run-check "headline-is-cold-overhead-and-bytes-per-edit"))
 
 (deftest dedup-wins-on-the-edge-fixtures
   (run-check "dedup-wins-on-the-edge-fixtures"))

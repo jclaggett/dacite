@@ -477,31 +477,41 @@
 (defn nested-config-stream-operation-1 [_] (sync-stream-op "nested-config" 0))
 (defn nested-config-stream-operation-2 [_] (sync-stream-op "nested-config" 1))
 
-(defn worst-rows-are-the-headline
-  "The headline of a run is the worst measure of each fixture that is not an
-   edge fixture: the highest overhead among storage's memory row, its edit
-   and its stream (not the disk backends), or among the wire's cold read,
-   re-sync, cold read of the change and stream."
+(defn headline-is-cold-overhead-and-bytes-per-edit
+  "The headline of a run (`perf/headline-rows`): per fixture that is not an
+   edge fixture, the overhead of its cold send and the bytes per edit, mean
+   and max across its edit (storage) or re-sync (wire) and its stream. Wire
+   adds packets per edit, ceil(bytes per edit / payload), for Dacite and for
+   raw, with the payload configurable (default 1,200 B)."
   [_]
   (let [storage [{:fixture "a" :backend "mem" :raw-bytes 10 :bytes 20 :excess 10 :ovh-bp 10000
                   :edit {:raw-bytes 1 :bytes 50 :excess 49 :ovh-bp 490000}
-                  :stream {:raw-bytes 4 :bytes 100 :excess 96 :ovh-bp 240000 :ops 4}}
+                  :stream {:raw-bytes 4 :bytes 100 :excess 96 :ovh-bp 240000 :ops 4 :max-op-bytes 40}}
                  {:fixture "a" :backend "file" :raw-bytes 10 :bytes 20 :ovh-bp 10000 :disk-ovh-bp 9990000}
                  {:fixture "zero-blob" :backend "mem" :raw-bytes 10 :bytes 900 :ovh-bp 890000}
                  {:fixture "b" :backend "mem" :raw-bytes 10 :bytes 30 :excess 20 :ovh-bp 20000
-                  :stream {:raw-bytes 2 :bytes 100 :excess 98 :ovh-bp 490000 :ops 2}}]
+                  :stream {:raw-bytes 2 :bytes 100 :excess 98 :ovh-bp 490000 :ops 2 :max-op-bytes 60}}]
         wire [{:fixture "b" :cold {:raw-bytes 5 :bytes 6 :excess 1 :ovh-bp 2000}
-               :resync {:raw-bytes 1 :bytes 4 :excess 3 :ovh-bp 30000}
+               :resync {:raw-bytes 1 :bytes 1300 :excess 1299 :ovh-bp 30000}
                :cold-changed {:raw-bytes 5 :bytes 6 :excess 1 :ovh-bp 2000}
-               :stream {:raw-bytes 4 :bytes 20 :excess 16 :ovh-bp 40000 :ops 4}}]]
-    (is (= [{:fixture "a" :phase "edit" :raw-bytes 1 :bytes 50 :excess 49 :ovh-bp 490000}
-            {:fixture "b" :phase "stream" :raw-bytes 2 :bytes 100 :excess 98 :ovh-bp 490000 :ops 2}]
-           (perf/worst-rows :storage storage))
-        "storage: the memory row and its edit and stream; disk and edge fixtures left out")
-    (is (= [{:fixture "b" :phase "stream" :raw-bytes 4 :bytes 20 :excess 16 :ovh-bp 40000 :ops 4}]
-           (perf/worst-rows :wire wire))
-        "wire: the worst of the four phases")
-    (is (str/includes? (run/worst-table (perf/worst-rows :storage storage)) "stream x2") "printed with its count")))
+               :stream {:raw-bytes 4 :bytes 5000 :excess 4996 :ovh-bp 40000 :ops 4
+                        :bytes-per-op 1250 :max-op-bytes 1400 :max-raw-op-bytes 1}}]]
+    (is (= [{:fixture "a" :cold-ovh-bp 10000 :bytes-per-edit 30 :max-bytes-per-edit 50}
+            {:fixture "b" :cold-ovh-bp 20000 :bytes-per-edit 50 :max-bytes-per-edit 60}]
+           (perf/headline-rows :storage storage))
+        "storage: cold overhead of the memory row; bytes per edit over the edit and the stream; disk and edge fixtures left out")
+    (is (= [{:fixture "b" :cold-ovh-bp 2000 :bytes-per-edit 1260 :max-bytes-per-edit 1400
+             :payload 1200
+             :raw-bytes-per-edit 1 :raw-max-bytes-per-edit 1
+             :packets-per-edit 2 :max-packets-per-edit 2
+             :raw-packets-per-edit 1 :raw-max-packets-per-edit 1}]
+           (perf/headline-rows :wire wire))
+        "wire: cold overhead; bytes per edit over the re-sync and the stream; packets at 1,200 B")
+    (is (= 1 (:packets-per-edit (first (perf/headline-rows :wire wire 2000))))
+        "the payload is configurable: 1,260 B is one packet of 2,000 B")
+    (is (= [0 1 2 3] (mapv #(perf/packets % 1200) [0 1200 1201 2401])) "packets = ceil(bytes / payload)")
+    (is (str/includes? (run/headline-table :wire (perf/headline-rows :wire wire)) "packets/edit")
+        "the wire headline prints packets per edit")))
 
 (defn dedup-wins-on-the-edge-fixtures
   "The 64 KiB zero blob is 16 identical pages that Dacite stores and sends once:
@@ -666,7 +676,8 @@
                                        (not (str/starts-with? % "H ="))
                                        (not (str/starts-with? % "edit:"))
                                        (not (str/starts-with? % "resync:"))
-                                       (not (str/starts-with? % "The worst")))
+                                       (not (str/starts-with? % "The worst"))
+                                       (not (str/starts-with? % "Per fixture")))
                                  (rest t))]
               :when (seq body)]
         (is (= 1 (count (set (map count body)))) "every row is as wide as the header")))
@@ -712,7 +723,7 @@
    "nested-config-cold-read-of-the-change" nested-config-cold-read-of-the-change
    "nested-config-stream-operation-1" nested-config-stream-operation-1
    "nested-config-stream-operation-2" nested-config-stream-operation-2
-   "worst-rows-are-the-headline" worst-rows-are-the-headline
+   "headline-is-cold-overhead-and-bytes-per-edit" headline-is-cold-overhead-and-bytes-per-edit
    "dedup-wins-on-the-edge-fixtures" dedup-wins-on-the-edge-fixtures
    "storage-measures-every-fixture-on-every-backend" storage-measures-every-fixture-on-every-backend
    "storage-on-the-file-store" storage-on-the-file-store

@@ -94,6 +94,7 @@
    :entries 14,
    :excess 2350,
    :max-op-bytes 1184,
+   :max-raw-op-bytes 9,
    :ops 2,
    :ovh-bp 1305556,
    :raw-bytes 18}}
@@ -112,6 +113,7 @@
    :entries 6,
    :excess 1024,
    :max-op-bytes 650,
+   :max-raw-op-bytes 78,
    :ops 2,
    :ovh-bp 71111,
    :raw-bytes 144}}
@@ -130,6 +132,7 @@
    :entries 11,
    :excess 1951,
    :max-op-bytes 1354,
+   :max-raw-op-bytes 9,
    :ops 2,
    :ovh-bp 1083889,
    :raw-bytes 18}}
@@ -148,6 +151,7 @@
    :entries 19,
    :excess 3360,
    :max-op-bytes 1982,
+   :max-raw-op-bytes 32,
    :ops 2,
    :ovh-bp 763636,
    :raw-bytes 44}}
@@ -395,6 +399,7 @@
    :entries 14,
    :excess 1284,
    :max-op-bytes 651,
+   :max-raw-op-bytes 9,
    :msgs 6,
    :ops 2,
    :ovh-bp 713333,
@@ -454,6 +459,7 @@
    :entries 6,
    :excess 992,
    :max-op-bytes 568,
+   :max-raw-op-bytes 78,
    :msgs 6,
    :ops 2,
    :ovh-bp 68889,
@@ -513,6 +519,7 @@
    :entries 11,
    :excess 1016,
    :max-op-bytes 517,
+   :max-raw-op-bytes 9,
    :msgs 6,
    :ops 2,
    :ovh-bp 564444,
@@ -572,6 +579,7 @@
    :entries 19,
    :excess 2168,
    :max-op-bytes 1106,
+   :max-raw-op-bytes 32,
    :msgs 6,
    :ops 2,
    :ovh-bp 492727,
