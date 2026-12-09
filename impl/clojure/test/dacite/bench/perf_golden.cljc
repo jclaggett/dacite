@@ -47,12 +47,28 @@
   :raw-bytes 6012,
   :read-ok? true}
  {:backend "mem",
+  :bytes 881,
+  :entries 5,
+  :excess 735,
+  :fixture "string-vector",
+  :ovh-bp 50342,
+  :raw-bytes 146,
+  :read-ok? true}
+ {:backend "mem",
+  :bytes 881,
+  :entries 5,
+  :excess 735,
+  :fixture "blob-vector",
+  :ovh-bp 50342,
+  :raw-bytes 146,
+  :read-ok? true}
+ {:backend "mem",
   :bytes 6633,
   :entries 44,
-  :excess 5853,
+  :excess 5817,
   :fixture "repeated-subvalues",
-  :ovh-bp 75038,
-  :raw-bytes 780,
+  :ovh-bp 71287,
+  :raw-bytes 816,
   :read-ok? true}
  {:backend "file",
   :bytes 2102,
@@ -95,12 +111,28 @@
   :raw-bytes 6012,
   :read-ok? true}
  {:backend "file",
+  :bytes 881,
+  :entries 5,
+  :excess 735,
+  :fixture "string-vector",
+  :ovh-bp 50342,
+  :raw-bytes 146,
+  :read-ok? true}
+ {:backend "file",
+  :bytes 881,
+  :entries 5,
+  :excess 735,
+  :fixture "blob-vector",
+  :ovh-bp 50342,
+  :raw-bytes 146,
+  :read-ok? true}
+ {:backend "file",
   :bytes 6633,
   :entries 44,
-  :excess 5853,
+  :excess 5817,
   :fixture "repeated-subvalues",
-  :ovh-bp 75038,
-  :raw-bytes 780,
+  :ovh-bp 71287,
+  :raw-bytes 816,
   :read-ok? true}])
 
 (def wire

@@ -29,6 +29,9 @@
 (deftest raw-is-below-bytes-except-on-edge-fixtures
   (run-check "raw-is-below-bytes-except-on-edge-fixtures"))
 
+(deftest string-vector-is-above-raw
+  (run-check "string-vector-is-above-raw"))
+
 (deftest dedup-wins-on-the-edge-fixtures
   (run-check "dedup-wins-on-the-edge-fixtures"))
 

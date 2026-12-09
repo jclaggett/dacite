@@ -1,11 +1,14 @@
 (ns dacite.bench.raw
   "Raw payload for the benchmarks: Dacite's own encoding of just the leaves, the
-   floor that overhead is measured against (benchmark spec, sections 2 and 4,
-   revisions a, b, d and e; docs/design/perf-baseline.md).
+   floor that overhead is measured against (benchmark spec, revision e;
+   docs/design/perf-baseline.md).
 
    Raw is leaf-only and has no dedup. It is what a stream of the value's
-   leaves costs in Dacite's encoding, with no inner nodes, hashes, references,
-   item or frame headers, and nothing shared or run-length packed. So
+   leaves costs in Dacite's encoding, with no inner nodes, hashes or
+   references, and no item or frame headers of the tree or the protocol. The
+   6-byte run header of each leaf chunk (and, in a run of strings or blobs,
+   the 4-byte length of each element) is part of the leaves' encoding and is
+   included. Nothing is shared or run-length packed. So
    `bytes - raw` is the cost of the tree and the protocol, in real code.
 
    Leaves are scalars, strings and blobs; map keys are leaves.
@@ -18,9 +21,12 @@
      of the encoded sizes of its chunk items (4,090 bytes of a blob, at most
      4,086 bytes of whole characters of a string, plus a 6-byte run header each).
      One that fits is a single lit, as above.
-   * A vector of one number type (all integers, or all floats) is a homogeneous
-     run: the sum of the encoded sizes of its `lit/chunk-run` items (`i64` or
-     `f64` at `lit/page-budget`).
+   * A vector of one leaf type (all integers, all floats, all strings, or all
+     blobs) is a homogeneous run: the sum of the encoded sizes of its
+     `lit/chunk-run` items (`i64`, `f64`, `string` or `blob` at
+     `lit/page-budget`), which is how Dacite stores it. A run of strings or
+     blobs costs a 6-byte run header plus 4 bytes of length and the bytes of
+     each element.
    * Maps and mixed vectors are the sum of their leaves, each as above, map
      keys included; the collections themselves cost 0.
 
@@ -111,12 +117,13 @@
         :else [x]))
 
 (defn- run-type
-  "`\"i64\"` or `\"f64\"` when vector `v` is a non-empty run of one number type,
-   else nil."
+  "The run type name when vector `v` is a non-empty run of one leaf type that
+   Dacite stores as a run: `i64`, `f64`, `string` or `blob`. Else nil (mixed
+   vectors, and vectors that hold maps or vectors): the sum of the leaves."
   [v]
   (when (seq v)
-    (let [ts (set (map #(when-not (or (coll? %) (string? %) (blob? %)) (leaf-type %)) v))]
-      (when (and (= 1 (count ts)) (#{"i64" "f64"} (first ts)))
+    (let [ts (set (map #(when-not (coll? %) (leaf-type %)) v))]
+      (when (and (= 1 (count ts)) (#{"i64" "f64" "string" "blob"} (first ts)))
         (first ts)))))
 
 (defn raw-size

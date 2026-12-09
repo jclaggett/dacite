@@ -115,8 +115,8 @@
 
 (def sizes
   "Fixture sizes per scale."
-  {:full {:map-keys 12 :depth 60 :vec-len 2000 :blob-len 65536 :items 600}
-   :smoke {:map-keys 3 :depth 4 :vec-len 20 :blob-len 6000 :items 12}})
+  {:full {:map-keys 12 :depth 60 :vec-len 2000 :blob-len 65536 :items 600 :str-vec-len 500 :blob-vec-len 500}
+   :smoke {:map-keys 3 :depth 4 :vec-len 20 :blob-len 6000 :items 12 :str-vec-len 20 :blob-vec-len 20}})
 
 ;; Plain data
 
@@ -137,6 +137,20 @@
   (let [r (rng 3)]
     (vec (repeatedly n r))))
 
+(defn- string-vector
+  "`n` distinct 3-character strings: a vector Dacite stores as a run of
+   strings."
+  [n]
+  (mapv (fn [i] (str (char (+ 97 (mod i 26)))
+                     (char (+ 97 (mod (quot i 26) 26)))
+                     (char (+ 97 (mod (quot i 676) 26)))))
+        (range n)))
+
+(defn- blob-vector
+  "`n` distinct 3-byte blobs: a vector Dacite stores as a run of blobs."
+  [n]
+  (mapv (fn [i] (seeded-bytes 3 (+ 1000 i))) (range n)))
+
 (defn- repeated-vector
   "`n` items drawn (by seed) from five distinct small maps, so the same few
    subvalues appear again and again."
@@ -149,7 +163,7 @@
 (defn fixtures
   "The fixtures for `scale` (`:full` or `:smoke`), in a fixed order."
   [scale]
-  (let [{:keys [map-keys depth vec-len blob-len items]} (get sizes scale)]
+  (let [{:keys [map-keys depth vec-len blob-len items str-vec-len blob-vec-len]} (get sizes scale)]
     [{:name "small-map"
       :plain (fn [] (small-map map-keys))
       :plain-changed (fn [] (assoc (small-map map-keys) "key-1" "changed"))}
@@ -165,6 +179,12 @@
      {:name "zero-blob"
       :plain (fn [] (zero-bytes blob-len))
       :plain-changed (fn [] (bump-byte (zero-bytes blob-len) (quot blob-len 2)))}
+     {:name "string-vector"
+      :plain (fn [] (string-vector str-vec-len))
+      :plain-changed (fn [] (assoc (string-vector str-vec-len) (quot str-vec-len 2) "changed"))}
+     {:name "blob-vector"
+      :plain (fn [] (blob-vector blob-vec-len))
+      :plain-changed (fn [] (assoc (blob-vector blob-vec-len) (quot blob-vec-len 2) (seeded-bytes 3 999999)))}
      {:name "repeated-subvalues"
       :plain (fn [] (repeated-vector items))
       :plain-changed (fn [] (conj (repeated-vector items) {"kind" "new"}))}]))

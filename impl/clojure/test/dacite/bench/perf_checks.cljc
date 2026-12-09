@@ -54,6 +54,15 @@
     (is (= 8192 (raw/leaf-size (apply str (repeat 8172 "x")))) "a string: two chunks of 4,086 bytes of whole characters")
     (is (= 65638 (raw/raw-size (perf/zero-bytes 65536))) "64 KiB: 16 chunks of 4,090 and one of 96, no dedup")
     (is (= 65638 (raw/raw-size (perf/seeded-bytes 65536 4))) "whatever the bytes"))
+  (testing "a vector of strings or of blobs is a run too, cut by the chunker"
+    (is (= 21 (raw/raw-size ["a" "b" "c"])) "three 1-char strings: a 6-byte run header and 3 x (4-byte length + 1)")
+    (is (= 21 (raw/raw-size (mapv (fn [i] (perf/seeded-bytes 1 i)) (range 3)))) "three 1-byte blobs: the same")
+    (is (= 6 (raw/raw-size ["a"])) "one element is one literal")
+    (is (= 3506 (raw/raw-size ((:plain (first (filter #(= "string-vector" (:name %)) (perf/fixtures :full)))))))
+        "500 distinct 3-char strings: one run, 6 + 500 x 7")
+    (is (= 3506 (raw/raw-size ((:plain (first (filter #(= "blob-vector" (:name %)) (perf/fixtures :full)))))))
+        "500 distinct 3-byte blobs: the same")
+    (is (= 15 (raw/raw-size ["7" 7])) "mixed: a string and an integer are leaves"))
   (testing "a vector of one number type is a run, cut by the chunker"
     (is (= 30 (raw/raw-size [7 7 7])) "a run of three i64: a 6-byte header and 24, no dedup")
     (is (= 16024 (raw/raw-size (vec (range 2000)))) "2,000 integers: four pages of at most 4,096 bytes")
@@ -66,8 +75,7 @@
   (testing "maps and mixed vectors are the sum of their leaves, keys included"
     (is (= 15 (raw/raw-size {"a" 1})) "a map key is a leaf: 6 and 9")
     (is (= 47 (raw/raw-size {"b" [1 22] "a" "xy" "c" {}})) "three keys, a run of two, a string; collections cost 0")
-    (is (= 18 (raw/raw-size ["a" "a" "b"])) "no dedup: three literals")
-    (is (= 15 (raw/raw-size ["7" 7])) "a string and an integer"))
+    (is (= 21 (raw/raw-size ["a" "a" "b"])) "no dedup: a run of three strings"))
   (testing "novel data (the raw of a resync)"
     (is (= 0 (raw/novel-size {"a" 1} {"a" 1})) "nothing changed")
     (is (= 16 (raw/novel-size {"a" 1} {"a" 1 "bb" 22})) "a new key and its value")
@@ -141,19 +149,52 @@
   [_]
   (is (= {"small-map" [66 69 12] "deep-nested-map" [216 225 14]
           "large-vector" [166 166 9] "large-blob" [6012 6012 6]
-          "zero-blob" [6012 6012 6] "repeated-subvalues" [780 797 8]}
+          "zero-blob" [6012 6012 6] "string-vector" [146 150 11] "blob-vector" [146 146 8]
+          "repeated-subvalues" [816 833 8]}
          (into {} (map (fn [fx] (let [a ((:plain fx)) b ((:plain-changed fx))]
                                   [(:name fx) [(raw/raw-size a) (raw/raw-size b) (raw/novel-size a b)]]))
                        (perf/fixtures :smoke))))
       "raw of the value, of the changed value, and of what is novel, per fixture")
   (is (= 290 (perf/h-bytes)) "H: the cold read of [0]"))
 
+(defn- fixture-plain
+  "The plain data of the fixture named `nm` at `scale`."
+  [scale nm]
+  ((:plain (first (filter #(= nm (:name %)) (perf/fixtures scale))))))
+
+(defn- big-vector-case
+  "The first `n` elements of the full-scale fixture named `nm`."
+  [nm n]
+  (vec (take n (fixture-plain :full nm))))
+
+;; JUSTIFICATION for the time (rule: a check over about 1.5 s needs one): a
+;; vector of short strings only drops below raw (counted per literal, the
+;; earlier rule) from about 290 elements up, and one cold read of 300 elements
+;; takes about 1.7 to 2 s on nbb (0.1 s on the JVM). The smoke string-vector
+;; fixture has 20 elements, where the handshake hides the difference.
+(defn string-vector-is-above-raw
+  "A vector of short strings is stored by Dacite as a run of strings, so raw
+   counts it as a `lit/chunk-run` run. 300 distinct 3-character strings: raw
+   (2,106) is at most the bytes of a cold read (2,387); before this change raw
+   was 2,400, over what was sent. The blob-vector fixture is the same run
+   encoding with the same sizes (checked without a transfer in
+   `raw-is-the-leaf-only-encoding`, and in the bench runs)."
+  [_]
+  (let [x (big-vector-case "string-vector" 300)
+        {:keys [bytes done?]} (perf/cold-read x)]
+    (is (= 300 (count x)) "300 elements")
+    (is done? "the read finished")
+    (is (<= (raw/raw-size x) bytes) "raw is at most the bytes sent")))
+
+;; JUSTIFICATION for the time (rule: a check over about 1.5 s needs one): one
+;; cold read of each smoke target fixture (six of them, the two edge fixtures
+;; excluded), which takes about 1.5 to 1.7 s on nbb.
 (defn raw-is-below-bytes-except-on-edge-fixtures
   "Raw is a floor for every fixture that is a target: a cold read sends at
    least its leaves. The edge fixtures repeat their data on purpose and
    Dacite dedups it, so there raw (no dedup) may be above what is sent
    (\"dedup won\"): no floor is asserted on them (the next check pins the zero
-   blob going below). One cold read per target fixture."
+   blob going below). One cold read per target fixture (smoke)."
   [_]
   (doseq [fx (remove #(perf/edge? (:name %)) (perf/fixtures :smoke))
           :let [x ((:plain fx))
@@ -279,6 +320,7 @@
    "leaf-sizes-match-the-encoder" leaf-sizes-match-the-encoder
    "raw-is-the-same-on-every-host" raw-is-the-same-on-every-host
    "raw-is-below-bytes-except-on-edge-fixtures" raw-is-below-bytes-except-on-edge-fixtures
+   "string-vector-is-above-raw" string-vector-is-above-raw
    "dedup-wins-on-the-edge-fixtures" dedup-wins-on-the-edge-fixtures
    "storage-measures-every-fixture-on-every-backend" storage-measures-every-fixture-on-every-backend
    "wire-resync-moves-less-than-a-cold-read" wire-resync-moves-less-than-a-cold-read
