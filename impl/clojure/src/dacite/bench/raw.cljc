@@ -21,14 +21,16 @@
      of the encoded sizes of its chunk items (4,090 bytes of a blob, at most
      4,086 bytes of whole characters of a string, plus a 6-byte run header each).
      One that fits is a single lit, as above.
-   * A vector of one leaf type (all integers, all floats, all strings, or all
-     blobs) is a homogeneous run: the sum of the encoded sizes of its
-     `lit/chunk-run` items (`i64`, `f64`, `string` or `blob` at
-     `lit/page-budget`), which is how Dacite stores it. A run of strings or
-     blobs costs a 6-byte run header plus 4 bytes of length and the bytes of
-     each element.
-   * Maps and mixed vectors are the sum of their leaves, each as above, map
-     keys included; the collections themselves cost 0.
+   * A vector is cut into maximal runs of one leaf type (`run-types`; a map
+     or vector element ends a run). A run of two or more is the sum of the
+     encoded sizes of its `lit/chunk-run` items at `lit/page-budget`, which is
+     how Dacite stores it (`rle-lits`): a 6-byte run header per chunk, then 8
+     bytes an integer or float, 1 byte a bool (not bit-packed), nothing for a
+     null, and 4 bytes of length plus the bytes of each string or blob. A run
+     of one is that leaf's literal. So 500 strings and one integer are a run
+     of strings and an i64, and 250 strings then 250 blobs are two runs.
+   * Maps are the sum of their keys and values, each as above; the
+     collections themselves cost 0.
 
    Novel data (resync): the same encoding of what is new to a receiver of the
    old value (`novel-size`). Overhead is integer basis points (`ovh-bp`, 100 =
@@ -116,23 +118,43 @@
         (vector? x) (mapcat leaves x)
         :else [x]))
 
-(defn- run-type
-  "The run type name when vector `v` is a non-empty run of one leaf type that
-   Dacite stores as a run: `i64`, `f64`, `string` or `blob`. Else nil (mixed
-   vectors, and vectors that hold maps or vectors): the sum of the leaves."
+(def run-types
+  "The leaf types a maximal run of in a vector is counted as one homogeneous
+   run (`lit/chunk-run` items): every plain leaf type. `rle-lits` groups
+   contiguous same-type lits the same way when Dacite stores a vector."
+  #{"i64" "f64" "bool" "null" "string" "blob"})
+
+(defn- segments
+  "Vector `v` cut into maximal runs of one leaf type, in order: each segment is
+   `[type elements]`, and a collection element is a segment of its own (type
+   nil)."
   [v]
-  (when (seq v)
-    (let [ts (set (map #(when-not (coll? %) (leaf-type %)) v))]
-      (when (and (= 1 (count ts)) (#{"i64" "f64" "string" "blob"} (first ts)))
-        (first ts)))))
+  (loop [xs (seq v) out []]
+    (if-not xs
+      out
+      (let [x (first xs)] ; false and nil are elements too
+        (if (coll? x)
+          (recur (next xs) (conj out [nil [x]]))
+          (let [t (leaf-type x)
+                [same rst] (split-with #(and (not (coll? %)) (= t (leaf-type %))) xs)]
+            (recur (seq rst) (conj out [t (vec same)]))))))))
+
+(defn- segment-size
+  "Raw bytes of one segment: a collection is its own raw, one leaf its literal
+   (a long string or blob cut into chunks), two or more leaves of one type a
+   run cut by the chunker. A run of bools is one byte a bool (Dacite does not
+   pack bits), a run of nulls only its run headers. Not the `repeat` form:
+   equal values in a run each count (no run-length packing)."
+  [raw-size [t xs]]
+  (cond (nil? t) (raw-size (first xs))
+        (= 1 (count xs)) (leaf-size (first xs))
+        :else (run-size (lit/chunk-run t xs lit/page-budget))))
 
 (defn raw-size
   "Raw bytes of plain data `x`: the leaf-only encoding (above)."
   [x]
   (cond (map? x) (reduce + 0 (map (fn [[k z]] (+ (raw-size k) (raw-size z))) x))
-        (vector? x) (if-let [t (run-type x)]
-                      (run-size (lit/chunk-run t x lit/page-budget))
-                      (reduce + 0 (map raw-size x)))
+        (vector? x) (reduce + 0 (map #(segment-size raw-size %) (segments x)))
         :else (leaf-size x)))
 
 (defn- byte-diff

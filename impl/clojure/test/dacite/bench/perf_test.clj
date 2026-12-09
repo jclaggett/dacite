@@ -32,6 +32,9 @@
 (deftest string-vector-is-above-raw
   (run-check "string-vector-is-above-raw"))
 
+(deftest mixed-and-bool-vectors-stay-above-raw
+  (run-check "mixed-and-bool-vectors-stay-above-raw"))
+
 (deftest dedup-wins-on-the-edge-fixtures
   (run-check "dedup-wins-on-the-edge-fixtures"))
 

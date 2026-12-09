@@ -88,15 +88,23 @@ which supersedes (a) and (d); `dacite.bench.raw`.)
   4,096): the sum of the encoded sizes of the chunk items, each a run with a
   6-byte header (4,090 bytes of a blob, at most 4,086 bytes of whole characters
   of a string). A 64 KiB blob is 16 items of 4,096 and one of 102: 65,638.
-* **A homogeneous run**: a non-empty vector of one leaf type, all integers
-  (`i64`), all floats (`f64`), all strings (`string`) or all blobs (`blob`),
-  is the sum of the encoded sizes of its `lit/chunk-run` items, which is how
-  Dacite stores it: 2,000 integers are 16,024 (four pages); 500 distinct
-  3-character strings are one run of 6 + 500 x (4 + 3) = 3,506. Counted as
-  standalone literals instead (8 each), those 500 strings were 4,000, more
-  than the 3,787 bytes a cold read sends.
-* **Maps and mixed vectors** are the sum of the encoded sizes of each leaf,
-  keys included (`{"a" 1}` is 6 + 9). A vector of one element is one literal.
+* **A vector is cut into maximal runs of one leaf type** (integers, floats,
+  bools, nulls, strings or blobs; a map or vector element ends a run), the way
+  Dacite's `rle-lits` groups a vector's elements. A run of two or more is the
+  sum of the encoded sizes of its `lit/chunk-run` items: a 6-byte run header
+  per chunk, then 8 bytes an integer or float, 1 byte a bool, nothing for a
+  null, and 4 bytes of length plus the bytes of each string or blob. A run of
+  one is that leaf's literal. 2,000 integers are 16,024 (four pages); 500
+  distinct 3-character strings are 6 + 500 x (4 + 3) = 3,506; those strings
+  and one integer are 3,515; 250 strings then 250 blobs are two runs, 3,512;
+  1,000 bools are 1,006. Equal values in a run each count (the `repeat` form is
+  dedup, which raw leaves out), so 300 nulls are 6.
+* **Bools are not bit-packed.** A run of bools is one byte each in Dacite's
+  encoding (`encode-lit-bytes` of a `run` of `bool`; the decoder reads a byte
+  per value). Counted as standalone literals (2 each), 1,000 bools were 2,000
+  raw against 1,287 sent (-35.7%); as a run they are 1,006 (+27.9%).
+* **Maps** are the sum of their keys and values, each as above
+  (`{"a" 1}` is 6 + 9).
 * A whole-number float (`1.0`) is refused on the JVM. Dacite builds it as an
   `f64` there and as the integer `1` on nbb (JavaScript has one number type), so
   the value itself, not only its raw, differs between hosts. This is a rule of

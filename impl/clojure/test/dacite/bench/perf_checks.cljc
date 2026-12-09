@@ -15,7 +15,9 @@
             [dacite.bench.perf-golden :as golden]
             [dacite.bench.perf-run :as run]
             [dacite.bench.raw :as raw]
+            [dacite.rooted.gc :as gc]
             [dacite.store :as store]
+            [dacite.store.bytes :as sbytes]
             [dacite.store.check :refer [is testing]]
             [dacite.store.pack :as pack]
             [dacite.value :as v]
@@ -35,6 +37,11 @@
             xa (perf/build fx a)]
         (is (= (hex xa) (hex (perf/build fx b))) "the same value every time")
         (is (not= (hex xa) (hex (perf/build-changed fx a))) "the change is a different value")))))
+
+(defn- fixture-plain
+  "The plain data of the fixture named `nm` at `scale`."
+  [scale nm]
+  ((:plain (first (filter #(= nm (:name %)) (perf/fixtures scale))))))
 
 (defn raw-is-the-leaf-only-encoding
   [_]
@@ -63,6 +70,22 @@
     (is (= 3506 (raw/raw-size ((:plain (first (filter #(= "blob-vector" (:name %)) (perf/fixtures :full)))))))
         "500 distinct 3-byte blobs: the same")
     (is (= 15 (raw/raw-size ["7" 7])) "mixed: a string and an integer are leaves"))
+  (testing "a vector is cut into maximal runs of one leaf type, each a run"
+    (let [s500 (fixture-plain :full "string-vector")
+          blobs (fixture-plain :full "blob-vector")]
+      (is (= 3515 (raw/raw-size (conj s500 7))) "500 strings and an integer: the run of strings (3,506) and an i64")
+      (is (= 3508 (raw/raw-size (conj s500 true))) "and a bool: 2")
+      (is (= 3512 (raw/raw-size (into (subvec s500 0 250) (subvec blobs 0 250))))
+          "250 strings then 250 blobs: two runs, 6 + 250 x 7 each")
+      (is (= 4000 (raw/raw-size (vec (mapcat (fn [i] [(nth s500 i) (nth blobs i)]) (range 250)))))
+          "alternating strings and blobs: no run, 500 literals of 8"))
+    (is (= 1006 (raw/raw-size (mapv #(odd? (quot (* % 7) 3)) (range 1000))))
+        "1,000 bools: one run, a 6-byte header and a byte a bool (Dacite does not pack bits)")
+    (is (= 5012 (raw/raw-size (mapv even? (range 5000)))) "5,000 bools: two chunks of at most 4,090")
+    (is (= 6 (raw/raw-size (vec (repeat 300 nil)))) "300 nulls: a run of nulls is only its header (not the repeat form)")
+    (is (= 2 (raw/raw-size [false])) "one bool is its literal")
+    (is (= 9 (raw/raw-size [true false nil])) "a run of two bools, then a null")
+    (is (= 49 (raw/raw-size ["ab" "c" {"k" 1} "de" "f"])) "a map ends a run: 17, 15, 17"))
   (testing "a vector of one number type is a run, cut by the chunker"
     (is (= 30 (raw/raw-size [7 7 7])) "a run of three i64: a 6-byte header and 24, no dedup")
     (is (= 16024 (raw/raw-size (vec (range 2000)))) "2,000 integers: four pages of at most 4,096 bytes")
@@ -157,11 +180,6 @@
       "raw of the value, of the changed value, and of what is novel, per fixture")
   (is (= 290 (perf/h-bytes)) "H: the cold read of [0]"))
 
-(defn- fixture-plain
-  "The plain data of the fixture named `nm` at `scale`."
-  [scale nm]
-  ((:plain (first (filter #(= nm (:name %)) (perf/fixtures scale))))))
-
 (defn- big-vector-case
   "The first `n` elements of the full-scale fixture named `nm`."
   [nm n]
@@ -202,6 +220,34 @@
     (testing (:name fx)
       (is done? "the read finished")
       (is (<= (raw/raw-size x) bytes) "raw is at most the bytes sent"))))
+
+(defn- stored-bytes
+  "The wire-v1 bytes of every entry reachable from plain data `x`, built in a
+   memory store (what storage counts; no transfer)."
+  [x]
+  (let [st (store/mem-store)
+        root (v/hash (perf/->value st x))]
+    (reduce + 0 (map (fn [hex] (sbytes/wire-bytes (store/await (store/s-get st (store/hex->hash hex)))))
+                     (gc/mark-reachable st root)))))
+
+;; JUSTIFICATION for the time (rule: a check over about 1.5 s needs one): the
+;; earlier raw went over what is stored only from about 500 strings (or 1,000
+;; bools) up, and building three such vectors takes about 2 s on nbb (0.1 s on
+;; the JVM).
+(defn mixed-and-bool-vectors-stay-above-raw
+  "Vectors that are not one run (review r3 of #94): strings then an integer,
+   strings then blobs, and bools. Dacite stores them as runs of one leaf type
+   each, and raw counts them so, so what is stored is never below raw (before,
+   raw counted each leaf as a literal and went 4.8 to 35.7% over the bytes
+   sent). Stored bytes, no transfer."
+  [_]
+  (let [s500 (fixture-plain :full "string-vector")
+        blobs (fixture-plain :full "blob-vector")]
+    (doseq [[nm x] [["500 strings and an integer" (conj s500 7)]
+                    ["250 strings then 250 blobs" (into (subvec s500 0 250) (subvec blobs 0 250))]
+                    ["1,000 bools" (mapv #(odd? (quot (* % 7) 3)) (range 1000))]]]
+      (testing nm
+        (is (<= (raw/raw-size x) (stored-bytes x)) "raw is at most what is stored")))))
 
 (defn dedup-wins-on-the-edge-fixtures
   "The 64 KiB zero blob is 16 identical pages that Dacite stores and sends once:
@@ -321,6 +367,7 @@
    "raw-is-the-same-on-every-host" raw-is-the-same-on-every-host
    "raw-is-below-bytes-except-on-edge-fixtures" raw-is-below-bytes-except-on-edge-fixtures
    "string-vector-is-above-raw" string-vector-is-above-raw
+   "mixed-and-bool-vectors-stay-above-raw" mixed-and-bool-vectors-stay-above-raw
    "dedup-wins-on-the-edge-fixtures" dedup-wins-on-the-edge-fixtures
    "storage-measures-every-fixture-on-every-backend" storage-measures-every-fixture-on-every-backend
    "wire-resync-moves-less-than-a-cold-read" wire-resync-moves-less-than-a-cold-read
