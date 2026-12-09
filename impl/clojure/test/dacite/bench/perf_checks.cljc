@@ -2,14 +2,17 @@
   "The performance baselines (`dacite.bench.perf`, `dacite.bench.perf-run`) at
    trivial sizes, so they keep running: the fixtures are deterministic, every
    fixture is measured on every backend and over the wire, a re-sync moves less
-   than a cold read, raw is a floor counted the same on every host, the tables
+   than a cold read, raw is the leaf-only encoding, a floor for the target
+   fixtures and counted the same on every host, the tables
    are aligned, and a run is saved as EDN. No timing
    is asserted (the numbers are for people: docs/design/perf-baseline.md). On
    the JVM (`dacite.bench.perf-test`) and on nbb (`npm run examples:test`).
    `is` is `dacite.store.check`."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
+            [clojure.data :as data]
             [dacite.bench.perf :as perf]
+            [dacite.bench.perf-golden :as golden]
             [dacite.bench.perf-run :as run]
             [dacite.bench.raw :as raw]
             [dacite.store :as store]
@@ -33,42 +36,51 @@
         (is (= (hex xa) (hex (perf/build fx b))) "the same value every time")
         (is (not= (hex xa) (hex (perf/build-changed fx a))) "the change is a different value")))))
 
-(defn raw-counts-distinct-leaf-values
+(defn raw-is-the-leaf-only-encoding
   [_]
-  (testing "one leaf of each plain type"
-    (is (= 8 (raw/leaf-size 5)) "an integer is an i64")
-    (is (= 8 (raw/leaf-size -1)) "of any sign")
-    (is (= 8 (raw/leaf-size 1099511627776)) "and any magnitude")
-    (is (= 8 (raw/leaf-size 0.5)) "a float is an f64")
-    (is (= 1 (raw/leaf-size true)) "a bool")
+  (testing "one leaf of each plain type: its encoded literal"
+    (is (= 9 (raw/leaf-size 5)) "an integer is an i64: tag and 8 bytes")
+    (is (= 9 (raw/leaf-size -1)) "of any sign")
+    (is (= 9 (raw/leaf-size 1099511627776)) "and any magnitude")
+    (is (= 9 (raw/leaf-size 0.5)) "a float is an f64")
+    (is (= 2 (raw/leaf-size true)) "a bool")
     (is (= 1 (raw/leaf-size nil)) "null: the tag is the value")
-    (is (= 3 (raw/leaf-size "abc")) "a string is its UTF-8 bytes")
-    (is (= 5 (raw/leaf-size "éaé")) "é is two")
-    (is (= 0 (raw/leaf-size "")) "the empty string")
-    (is (= 6000 (raw/leaf-size (perf/seeded-bytes 6000 4))) "a blob is its length"))
-  (testing "values"
+    (is (= 8 (raw/leaf-size "abc")) "a string: tag, u32 length, its UTF-8 bytes")
+    (is (= 10 (raw/leaf-size "éaé")) "é is two bytes")
+    (is (= 5 (raw/leaf-size "")) "the empty string")
+    (is (= 15 (raw/leaf-size (perf/seeded-bytes 10 4))) "a blob: tag, u32 length, its bytes"))
+  (testing "a string or blob over a page is the sum of its chunk items"
+    (is (= 6012 (raw/leaf-size (perf/seeded-bytes 6000 4))) "a blob: 4,090 and 1,910 bytes, a 6-byte run header each")
+    (is (= 8192 (raw/leaf-size (apply str (repeat 8172 "x")))) "a string: two chunks of 4,086 bytes of whole characters")
+    (is (= 65638 (raw/raw-size (perf/zero-bytes 65536))) "64 KiB: 16 chunks of 4,090 and one of 96, no dedup")
+    (is (= 65638 (raw/raw-size (perf/seeded-bytes 65536 4))) "whatever the bytes"))
+  (testing "a vector of one number type is a run, cut by the chunker"
+    (is (= 30 (raw/raw-size [7 7 7])) "a run of three i64: a 6-byte header and 24, no dedup")
+    (is (= 16024 (raw/raw-size (vec (range 2000)))) "2,000 integers: four pages of at most 4,096 bytes")
+    (is (= 9 (raw/raw-size [5])) "one element is one literal")
     (is (= 0 (raw/raw-size [])) "no leaves")
-    (is (= 9 (raw/raw-size {"a" 1})) "a map key is a leaf")
-    (is (= 21 (raw/raw-size {"b" [1 22] "a" "xy" "c" {}})) "no brackets, no separators")
-    (is (= 8 (raw/raw-size [7 7 7])) "a repeated value counts once")
-    (is (= 2 (raw/raw-size ["a" "a" "b"])) "a repeated string too")
-    (is (= 1 (raw/raw-size {"k" "k"})) "a key and a value that are the same string")
-    (is (= 9 (raw/raw-size ["7" 7])) "a string and an integer are different values")
-    (is (= 6000 (raw/raw-size [(perf/seeded-bytes 6000 4) (perf/seeded-bytes 6000 4)])) "equal blobs once")
-    (is (= 12000 (raw/raw-size [(perf/seeded-bytes 6000 4) (perf/seeded-bytes 6000 5)])) "different blobs both"))
-  (testing "novel data"
+    (is (= 18 (raw/raw-size [1 1.5])) "mixed numbers are leaves: two literals")
+    #?(:clj (is (= :non-portable-float (try (raw/raw-size [1 1.0]) (catch Exception e (:problem (ex-data e)))))
+                "a whole-number float is refused on the JVM: nbb would read it as an integer")
+       :cljs (is (= 30 (raw/raw-size [1 1.0 1])) "nbb reads 1.0 as the integer 1, as Dacite does here (the JVM refuses it)")))
+  (testing "maps and mixed vectors are the sum of their leaves, keys included"
+    (is (= 15 (raw/raw-size {"a" 1})) "a map key is a leaf: 6 and 9")
+    (is (= 47 (raw/raw-size {"b" [1 22] "a" "xy" "c" {}})) "three keys, a run of two, a string; collections cost 0")
+    (is (= 18 (raw/raw-size ["a" "a" "b"])) "no dedup: three literals")
+    (is (= 15 (raw/raw-size ["7" 7])) "a string and an integer"))
+  (testing "novel data (the raw of a resync)"
     (is (= 0 (raw/novel-size {"a" 1} {"a" 1})) "nothing changed")
-    (is (= 10 (raw/novel-size {"a" 1} {"a" 1 "bb" 22})) "a new key and its value")
-    (is (= 8 (raw/novel-size {"a" [1 2 3]} {"a" [1 -1 3]})) "a new integer")
+    (is (= 16 (raw/novel-size {"a" 1} {"a" 1 "bb" 22})) "a new key and its value")
+    (is (= 9 (raw/novel-size {"a" [1 2 3]} {"a" [1 -1 3]})) "a new integer")
     (is (= 0 (raw/novel-size {"a" [1 2 3]} {"a" [1 3 3]})) "an integer the receiver has is not novel")
-    (is (= 8 (raw/novel-size [1 2] [1 2 333 333])) "added, counted once")
+    (is (= 18 (raw/novel-size [1 2] [1 2 333 333])) "added: every occurrence, no dedup")
     (is (= 0 (raw/novel-size {"a" 1 "b" 2} {"a" 1})) "a removed key counts nothing")
-    (is (= 1 (raw/novel-size (perf/seeded-bytes 50 1) (perf/bump-byte (perf/seeded-bytes 50 1) 7)))
-        "a blob: the bytes that differ")
-    (is (= 9 (raw/novel-size ["bottom"] ["bottom, changed"])) "a string: positional, the bytes added")
-    (is (= 1 (raw/novel-size ["abc"] ["abd"])) "and the bytes that differ")
+    (is (= 6 (raw/novel-size (perf/seeded-bytes 50 1) (perf/bump-byte (perf/seeded-bytes 50 1) 7)))
+        "a blob: one literal of the bytes that differ (tag, length, 1 byte)")
+    (is (= 14 (raw/novel-size ["bottom"] ["bottom, changed"])) "a string: positional, the 9 bytes added")
+    (is (= 6 (raw/novel-size ["abc"] ["abd"])) "and the bytes that differ")
     (is (= 0 (raw/novel-size ["abc"] ["ab"])) "a shorter string adds nothing")
-    (is (= 7 (raw/novel-size {"k" 5} {"k" "changed"})) "a string where an integer was is whole")
+    (is (= 12 (raw/novel-size {"k" 5} {"k" "changed"})) "a string where an integer was is whole")
     (is (= 0 (raw/novel-size ["x" 1] [1 "x"])) "moved values are not novel")
     (doseq [fx (perf/fixtures :smoke)]
       (let [c (raw/novel-size ((:plain fx)) ((:plain-changed fx)))]
@@ -78,7 +90,7 @@
     (is (= 10000 (raw/ovh-bp 200 100)) "twice the raw is 100%")
     (is (= 0 (raw/ovh-bp 100 100)) "equal is 0")
     (is (= 3333 (raw/ovh-bp 4 3)) "a third")
-    (is (= -6667 (raw/ovh-bp 1 3)) "below raw is negative (a bug in the baseline)")
+    (is (= -6667 (raw/ovh-bp 1 3)) "below raw is negative: dedup won (an edge fixture only)")
     (is (= 1 (raw/ovh-bp 40002 40000)) "half a basis point rounds up")
     (is (= -1 (raw/ovh-bp 39998 40000)) "and away from zero below")
     (is (= 0 (raw/ovh-bp 40001 40000)) "a quarter rounds to 0")
@@ -123,16 +135,45 @@
   (is (= 8 (per-element (map #(+ 0.5 %) (range 10)) (map #(+ 0.5 %) (range 20)))) "and per float"))
 
 (defn raw-is-the-same-on-every-host
-  "The raw sizes of the smoke fixtures and the handshake floor are these
-   numbers on the JVM and on nbb (this check runs on both)."
+  "The raw of the smoke fixtures and the handshake floor are these numbers on
+   the JVM and on nbb (this check runs on both; the storage and wire checks
+   compare whole rows with `dacite.bench.perf-golden`)."
   [_]
-  (is (= {"small-map" [40 39 7] "deep-nested-map" [80 89 9] "large-vector" [160 160 8]
-          "large-blob" [6000 6000 1] "repeated-subvalues" [71 74 3]}
-         (into {} (map (fn [fx] [(:name fx) [(raw/raw-size ((:plain fx))) (raw/raw-size ((:plain-changed fx)))
-                                            (raw/novel-size ((:plain fx)) ((:plain-changed fx)))]])
+  (is (= {"small-map" [66 69 12] "deep-nested-map" [216 225 14]
+          "large-vector" [166 166 9] "large-blob" [6012 6012 6]
+          "zero-blob" [6012 6012 6] "repeated-subvalues" [780 797 8]}
+         (into {} (map (fn [fx] (let [a ((:plain fx)) b ((:plain-changed fx))]
+                                  [(:name fx) [(raw/raw-size a) (raw/raw-size b) (raw/novel-size a b)]]))
                        (perf/fixtures :smoke))))
-      "raw, raw changed and novel, per fixture")
+      "raw of the value, of the changed value, and of what is novel, per fixture")
   (is (= 290 (perf/h-bytes)) "H: the cold read of [0]"))
+
+(defn raw-is-below-bytes-except-on-edge-fixtures
+  "Raw is a floor for every fixture that is a target: a cold read sends at
+   least its leaves. The edge fixtures repeat their data on purpose and
+   Dacite dedups it, so there raw (no dedup) may be above what is sent
+   (\"dedup won\"): no floor is asserted on them (the next check pins the zero
+   blob going below). One cold read per target fixture."
+  [_]
+  (doseq [fx (remove #(perf/edge? (:name %)) (perf/fixtures :smoke))
+          :let [x ((:plain fx))
+                {:keys [bytes done?]} (perf/cold-read x)]]
+    (testing (:name fx)
+      (is done? "the read finished")
+      (is (<= (raw/raw-size x) bytes) "raw is at most the bytes sent"))))
+
+(defn dedup-wins-on-the-edge-fixtures
+  "The 64 KiB zero blob is 16 identical pages that Dacite stores and sends once:
+   its overhead is negative against the leaf-only raw (65,638 bytes), and is
+   labeled \"dedup won\" in the tables."
+  [_]
+  (let [x (perf/zero-bytes 65536)
+        {:keys [bytes done?]} (perf/cold-read x)]
+    (is done? "the read finished")
+    (is (neg? (raw/ovh-bp bytes (raw/raw-size x))) "fewer bytes than the leaves: dedup won")
+    (is (= "edge: dedup won" (run/flag "zero-blob" -7000)) "the table says so")
+    (is (= "edge" (run/flag "repeated-subvalues" 500)) "an edge fixture is never a target")
+    (is (= "!" (run/flag "small-map" 20000)) "a target is flagged by its overhead")))
 
 (defn storage-measures-every-fixture-on-every-backend
   [_]
@@ -151,7 +192,11 @@
                       (= (raw/ovh-bp (:disk-bytes %) (:raw-bytes %)) (:disk-ovh-bp %)))
                 measured)
         "raw bytes, excess, and overhead as (stored - raw) / raw for the wire bytes and the disk bytes")
-    (is (every? #(<= (:raw-bytes %) (:bytes %)) measured) "raw is a floor: overhead is never negative")
+    (is (every? #(<= (:raw-bytes %) (:bytes %)) (remove #(perf/edge? (:fixture %)) measured))
+        "raw is a floor for every fixture that is a target (the edge fixtures may be negative: dedup won)")
+    (let [got (perf/comparable rows)]
+      (is (= golden/storage got) (str "the rows pinned in perf_golden.cljc (the same on the JVM and nbb): "
+                                       (pr-str (take 2 (data/diff golden/storage got))))))
     (is (every? #(some? (:disk-bytes %)) (remove #(= "mem" (:backend %)) measured))
         "a disk backend has a size on disk")
     (doseq [fx names]
@@ -190,7 +235,10 @@
         (is (= 0 (:p0-bytes row)) "asking again for a held root costs nothing (p = 0)")
         (is (and (pos? (:h row)) (every? #(<= (:h row) (:bytes %)) [cold resync cold-changed]))
             "every transfer costs at least H")
-        (is (<= (:resp-bytes cold) (:bytes cold)) "the responder's share is part of the whole")))))
+        (is (<= (:resp-bytes cold) (:bytes cold)) "the responder's share is part of the whole")))
+    (let [got (perf/comparable rows)]
+      (is (= golden/wire got) (str "the rows pinned in perf_golden.cljc (the same on the JVM and nbb): "
+                                    (pr-str (take 2 (data/diff golden/wire got))))))))
 
 (defn tables-are-aligned-and-the-run-is-saved
   [_]
@@ -227,9 +275,11 @@
 
 (def checks
   {"fixtures-are-deterministic" fixtures-are-deterministic
-   "raw-counts-distinct-leaf-values" raw-counts-distinct-leaf-values
+   "raw-is-the-leaf-only-encoding" raw-is-the-leaf-only-encoding
    "leaf-sizes-match-the-encoder" leaf-sizes-match-the-encoder
    "raw-is-the-same-on-every-host" raw-is-the-same-on-every-host
+   "raw-is-below-bytes-except-on-edge-fixtures" raw-is-below-bytes-except-on-edge-fixtures
+   "dedup-wins-on-the-edge-fixtures" dedup-wins-on-the-edge-fixtures
    "storage-measures-every-fixture-on-every-backend" storage-measures-every-fixture-on-every-backend
    "wire-resync-moves-less-than-a-cold-read" wire-resync-moves-less-than-a-cold-read
    "tables-are-aligned-and-the-run-is-saved" tables-are-aligned-and-the-run-is-saved})

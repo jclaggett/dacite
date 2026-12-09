@@ -509,8 +509,9 @@
    page's own item header. Matches the encoded size of the item (a ref is
    its 32 bytes and a tag; a singleton its body and a tag; a run its
    header and its values, one `repeat` copy counted per value so the page
-   stays bounded in elements). The 32x32-byte children budget of spine
-   pages is a count of children, not this.
+   stays bounded in elements). Spine pages of refs fill to the same
+   `page-budget` (up to 127 refs in a run of 32-byte refs); only HAMT bitmap pages
+   are bounded by a count, 32 children.
 
    A `string` or `blob` counts its own length, alone, in a `run` and in a
    `repeat` (they used to count 0 in the last two, so a page could grow

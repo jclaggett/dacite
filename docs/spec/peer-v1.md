@@ -258,8 +258,9 @@ vector: node items and literals together.
 **Node items (decision Q3, done in M1.1a).** A sender SHOULD keep each node item
 within one frame payload. Since M1.1a every page is at most about 4 KiB of wire
 bytes (the leaf page budget is 4096, below: it counts a tag on every single
-element and a header on every run, so it follows the wire size) and a spine or
-bitmap page is at most 32 refs, so the largest node item the reference
+element and a header on every run, so it follows the wire size; a finger-tree
+page of refs fills to the same budget, up to 127 refs) and a HAMT bitmap
+page is at most 32 refs, so the largest node item the reference
 serializer writes is under 5 000 bytes (`frame/max-node-item-bytes`; the largest
 seen is about 4 200, for pages of alternating one-byte kinds). A property test
 builds strings (with characters outside the BMP), blobs, vectors of ints,

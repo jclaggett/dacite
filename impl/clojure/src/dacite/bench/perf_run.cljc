@@ -64,9 +64,18 @@
 
 (def legend
   "What the overhead columns and the flag mean."
-  (str "raw = the distinct leaf values in payload bytes (resync: only what is novel to the client)."
-       " excess = bytes - raw; ovh% = excess / raw. flag: ! over 100%, ok under 10%."
+  (str "raw = Dacite's encoding of just the leaves, no dedup (resync: only what is novel to the client)."
+       " excess = bytes - raw; ovh% = excess / raw. flag: ! over 100%, ok under 10%;"
+       " edge = a sanity fixture that repeats its data, not a target (dedup won = below raw)."
        " See docs/design/perf-baseline.md."))
+
+(defn flag
+  "The flag of a row: `perf/overhead-flag` of the overheads `bps`, or for an
+   edge fixture `edge`, or `edge: dedup won` when one is negative."
+  [fixture & bps]
+  (if (perf/edge? fixture)
+    (if (some neg? (remove nil? bps)) "edge: dedup won" "edge")
+    (apply perf/overhead-flag bps)))
 
 (defn storage-table [rows]
   (str
@@ -78,7 +87,7 @@
               [(:fixture r) (:backend r) (fmt-int (:entries r)) (fmt-int (:raw-bytes r))
                (fmt-int (:bytes r)) (fmt-int (:excess r)) (fmt-bp (:ovh-bp r))
                (fmt-int (:disk-bytes r)) (fmt-bp (:disk-ovh-bp r))
-               (perf/overhead-flag (:ovh-bp r) (:disk-ovh-bp r))
+               (flag (:fixture r) (:ovh-bp r) (:disk-ovh-bp r))
                (fmt-ms (:build-ms r)) (fmt-ms (:write-ms r)) (fmt-ms (:read-ms r))]))
           2)
    (apply str (for [[be reason] (distinct (keep (fn [r] (when (:skipped r) [(:backend r) (:skipped r)])) rows))]
@@ -94,7 +103,7 @@
                 :let [x (get r phase)]]
             [(:fixture r) (name phase) (fmt-int (:entries x)) (fmt-int (:stored-bytes x)) (fmt-int (:msgs x))
              (fmt-int (:raw-bytes x)) (fmt-int (:bytes x)) (fmt-int (:excess x)) (fmt-bp (:ovh-bp x))
-             (perf/overhead-flag (:ovh-bp x))
+             (flag (:fixture r) (:ovh-bp x))
              (fmt-int (:resp-bytes x)) (fmt-ms (:ms x))
              (if (= phase :resync) (fmt-bp (:saved-bp r)) "")])
           2)

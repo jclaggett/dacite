@@ -1,12 +1,15 @@
 # Dense sequence leaves
 
-**Status:** implemented. Digits and nodes are 1k literal pages.
+**Status:** implemented. Digits and nodes are literal pages, filled to
+`lit/page-budget` (1,024 bytes when this was written; 4,096 since M1.1a item 5,
+`docs/design/leaf-chunking.md`).
 
 **Related:** `docs/design/boxed-u8-runs.md` (u8 run payload is a copied
 byte buffer), `docs/design/leaf-chunking.md` (transport only; durable model
 unchanged), `impl/clojure/src/dacite/value/collections.cljc`
 (`string-with-store`, `blob-with-store`),
-`impl/clojure/src/dacite/value/finger_tree.cljc` (digits 1–32, nodes 2–32).
+`impl/clojure/src/dacite/value/finger_tree.cljc` (pages fill by bytes, not
+by a child count).
 
 ## What broke
 
@@ -17,8 +20,8 @@ Full books do not fit the current value constructors.
 Strings and blobs are finger trees whose leaves are one scalar each.
 `string-with-store` does `put-scalar!` per character, then
 `ft-from-value-hashes` (conj-right). `blob-with-store` does the same per
-byte. A node holds up to 32 child hashes, so one full node is 1,024 bytes
-of hashes before its measure. The character or byte scalar is interned
+byte. A node then held up to 32 child hashes, so one full node was 1,024
+bytes of hashes before its measure. The character or byte scalar is interned
 once. The cost is a 32-byte hash slot at every index, plus a node per
 handful of slots, plus the object graph built before the root commits.
 
@@ -77,11 +80,14 @@ chunk size becomes part of the format.
 ## Decision
 
 `ft/digit` and `ft/node` are the same kind of page: a **literal** of the
-direct children, filled to **1,024 payload bytes**. There is no separate
+direct children, filled to **`lit/page-budget` payload bytes** (1,024 when
+decided; 4,096 since M1.1a item 5, on purpose: fewer pages and bytes for long
+values, about twice the bytes for a one-element edit). There is no separate
 pointer-page type. A 32-byte `ref` is one payload a run can hold, used when
 a child’s own literal does not fit (a large value, or an `ft/*` spine
-child). Occupancy is whatever fits. 32 is how many hashes fit; ~1,024 is
-how many bytes fit.
+child). Occupancy is whatever fits: at 4,096 bytes, up to 127 refs in one
+run of refs (32 bytes each; 85 measured in a 50,000-element vector), about 32
+at 1,024, and a page can mix refs with inline runs.
 
 A page body is the pack sequence-literal algebra (`run` / `repeat` /
 nested value lits) plus `ref`. Mixed pages are like HTML: text runs with

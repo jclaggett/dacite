@@ -21,7 +21,8 @@
    `entries` and `bytes` count what is reachable from the root (`bytes` is the
    wire-v1 size of each entry, the same on every backend); `disk-bytes` is the
    size on disk (nil for memory). `raw-bytes` is the raw size of the plain data
-   (below), `excess` is `bytes - raw`, and `ovh-bp` and `disk-ovh-bp` are
+   (below: the leaf-only encoding), `excess` is `bytes - raw`, and `ovh-bp` and
+   `disk-ovh-bp` are
    `(stored - raw) / raw` in basis points (100 = 1%) for `bytes` and
    `disk-bytes`.
 
@@ -39,9 +40,13 @@
    the smallest cold read, `h-bytes`) and `p0-bytes` (asking again for a root the
    client holds; 0).
 
-   Raw payload: `dacite.bench.raw` (distinct leaf values in their payload bytes;
-   `raw/raw-size`, `raw/novel-size`). Integers only, the same on every host.
-   docs/design/perf-baseline.md has the exact definition."
+   Raw payload: `dacite.bench.raw` (Dacite's own encoding of just the leaves, no
+   dedup; `raw/raw-size`, `raw/novel-size`). Integers only, the same on every
+   host. docs/design/perf-baseline.md has the exact definition.
+
+   Edge fixtures (`edge-fixtures`): `zero-blob` and `repeated-subvalues` repeat
+   their data on purpose, which Dacite dedups and raw does not. They are sanity
+   checks, excluded from targets; a negative overhead there is \"dedup won\"."
   (:require [clojure.string :as str]
             [dacite.bench.raw :as raw]
             [dacite.peer.client :as client]
@@ -89,6 +94,11 @@
        :cljs (let [b (js/Uint8Array. n)]
                (dotimes [i n] (aset b i (mod (r) 256)))
                b))))
+
+(defn zero-bytes
+  "`n` zero bytes, as host bytes."
+  [n]
+  #?(:clj (byte-array n) :cljs (js/Uint8Array. n)))
 
 (defn bump-byte
   "A copy of host bytes `bs` with the byte at `i` changed."
@@ -152,6 +162,9 @@
      {:name "large-blob"
       :plain (fn [] (seeded-bytes blob-len 4))
       :plain-changed (fn [] (bump-byte (seeded-bytes blob-len 4) (quot blob-len 2)))}
+     {:name "zero-blob"
+      :plain (fn [] (zero-bytes blob-len))
+      :plain-changed (fn [] (bump-byte (zero-bytes blob-len) (quot blob-len 2)))}
      {:name "repeated-subvalues"
       :plain (fn [] (repeated-vector items))
       :plain-changed (fn [] (conj (repeated-vector items) {"kind" "new"}))}]))
@@ -200,6 +213,17 @@
     (cond (some #(> % over-limit) ps) "!"
           (and (seq ps) (every? #(< % target) ps)) "ok"
           :else "")))
+
+(def edge-fixtures
+  "Fixtures that repeat their data on purpose, which Dacite dedups and raw (no
+   dedup) does not: sanity checks, excluded from targets. Their overhead may be
+   negative (\"dedup won\")."
+  #{"zero-blob" "repeated-subvalues"})
+
+(defn edge?
+  "Whether the fixture named `fixture` is an edge fixture."
+  [fixture]
+  (contains? edge-fixtures fixture))
 
 (defn select-fixtures
   "The fixtures of `scale` whose name contains one of the strings in `only`
@@ -382,16 +406,23 @@
      :sim-ms (- @clock sim0)
      :done? (client/done? c root)}))
 
+(defn cold-read
+  "One cold read of plain data `x` into an empty client: the transfer's
+   counters (`transfer!`)."
+  [x]
+  (let [src (store/mem-store)
+        root (v/hash (->value src x))]
+    (transfer! (peer-net src (store/mem-store)) root)))
+
 (defn h-bytes
   "The handshake floor `H`: the bytes, both directions, of the smallest cold
    read, the one-element vector `[0]` into an empty client (connection hellos
    excluded, as in every transfer)."
   []
-  (let [src (store/mem-store)
-        x (v/hash (->value src [0]))]
-    (:bytes (transfer! (peer-net src (store/mem-store)) x))))
+  (:bytes (cold-read [0])))
 
-(defn- wire-row
+(defn wire-row
+  "The wire measures of fixture `fx` (`h`: the run's handshake floor)."
   [fx h]
   (let [src (store/mem-store)
         plain ((:plain fx))
@@ -427,3 +458,24 @@
   ([scale only]
    (let [h (h-bytes)]
      (mapv #(wire-row % h) (select-fixtures scale only)))))
+
+(defn comparable
+  "Rows with what may differ between hosts or runs removed: the times
+   (`:ms`, `:build-ms`, `:write-ms`, `:read-ms`), the size on disk (the file
+   store writes different EDN text on the JVM and nbb) and LMDB rows (nbb may
+   lack the addon). The rest must be identical on the JVM and nbb."
+  [rows]
+  (mapv (fn [r]
+          (let [drop-t #(dissoc % :ms :build-ms :write-ms :read-ms :disk-bytes :disk-ovh-bp)]
+            (reduce (fn [m k] (if (map? (get m k)) (update m k drop-t) m))
+                    (drop-t r) [:cold :resync :cold-changed])))
+        (remove #(= "lmdb" (:backend %)) rows)))
+
+(defn parity-rows
+  "The smoke rows the parity check pins (`dacite.bench.perf-golden`):
+   storage on every backend but LMDB, and the wire rows of the small map and
+   the blob. To refresh after a deliberate change: print this on the JVM, paste
+   it into perf_golden.cljc, and run the check on nbb too."
+  []
+  {:storage (comparable (storage-rows :smoke))
+   :wire (comparable (wire-rows :smoke ["small-map" "large-blob"]))})

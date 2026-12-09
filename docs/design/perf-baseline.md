@@ -46,51 +46,74 @@ values on every host and every run):
 | `deep-nested-map` | 60 levels, each a map of a number, a name and the next level | the innermost value differs |
 | `large-vector` | 2,000 integers | `assoc` the middle element |
 | `large-blob` | 64 KiB of seeded bytes | one byte in the middle differs |
-| `repeated-subvalues` | a vector of 600 items drawn from 5 distinct maps | `conj` one more item |
+| `zero-blob` (edge) | 64 KiB of zero bytes (identical pages) | one byte in the middle differs |
+| `repeated-subvalues` (edge) | a vector of 600 items drawn from 5 distinct maps | `conj` one more item |
+
+**Edge fixtures.** `zero-blob` and `repeated-subvalues` repeat their data on
+purpose, and Dacite stores and sends repeats once (shared hashes), which raw
+does not model. They are sanity checks: excluded from targets, flagged `edge` in
+the tables (`edge: dedup won` where the overhead is negative, meaning Dacite sent
+less than the leaves). A check pins that the zero blob goes negative, and that
+every other fixture sends at least its raw. Realistic fixtures (records and
+logs, text, numeric time series, nested config) come in a later PR. Spec
+revision (e).
 
 ## Raw payload and overhead
 
-Overhead says how much more a form costs than the data it carries, so it needs a
-floor with no Dacite structure: no hashes, no type tags or lengths, no framing,
-no brackets. (Benchmark spec, sections 2 to 4, with the Dec 9 revisions.)
+Overhead says how much more a form costs than the data it carries. Raw is
+**Dacite's own encoding of just the leaves**, with no inner nodes, hashes,
+references, item or frame headers, and **no dedup**. So `bytes - raw` is exactly
+the representation tax: tree, hashes and protocol. (Benchmark spec, revision e,
+which supersedes (a) and (d); `dacite.bench.raw`.)
 
-**Raw = the distinct leaf values, in their payload bytes** (`dacite.bench.raw`):
-
-* A leaf is a scalar, a string or a blob. Map keys are leaves. Collections
-  cost 0.
-* A leaf counts the bytes Dacite's encoder writes after its type tag
-  (`raw/type-bytes`; a check compares every type with
-  `dacite.wire.binary/encode-lit-bytes`):
+* A leaf is a scalar, a string or a blob. Map keys are leaves. Collections cost 0.
+* **A scalar** is its `dacite.wire.binary/encode-lit-bytes` size, tag included:
 
 | leaf | raw bytes |
 |---|---|
-| integer (`i64`; every plain integer) | 8 |
-| float (`f64`) | 8 |
-| `i32`, `u32`, `f32` / `i16`, `u16` / `i8`, `u8`, `bool` | 4 / 2 / 1 |
-| `u64` / `u256` | 8 / 32 |
-| `null`, `negative` (no payload; the tag is the value) | 1 |
-| string, char | its UTF-8 bytes |
-| blob | its bytes |
+| integer (`i64`; every plain integer) | 9 |
+| float with a fraction (`f64`) | 9 |
+| `bool` | 2 |
+| `null` | 1 |
+| string | 5 + its UTF-8 bytes (tag, u32 length) |
+| blob | 5 + its bytes |
 
-* **Distinct:** a value that occurs more than once counts once, by type and
-  value. Dacite stores and sends it once (runs, repeats, shared subvalues), so
-  only the distinct sum is a floor; counted per occurrence, 200 equal integers
-  would be 1,600 raw bytes against 19 encoded. With this raw, `ovh%` is never
-  negative (a check asserts it on every storage row and every cold read).
+* **A string or blob over one page** is cut by Dacite's own chunker, the one
+  `ft-from-run` uses for its leaf pages (`lit/chunk-run` at `lit/page-budget`,
+  4,096): the sum of the encoded sizes of the chunk items, each a run with a
+  6-byte header (4,090 bytes of a blob, at most 4,086 bytes of whole characters
+  of a string). A 64 KiB blob is 16 items of 4,096 and one of 102: 65,638.
+* **A homogeneous run**: a non-empty vector of integers only (`i64`), or of
+  floats only (`f64`), is the sum of the encoded sizes of its `lit/chunk-run`
+  items: 2,000 integers are 16,024 (four pages).
+* **Maps and mixed vectors** are the sum of the encoded sizes of each leaf,
+  keys included (`{"a" 1}` is 6 + 9). A vector of one element is one literal.
+* A whole-number float (`1.0`) is refused on the JVM. Dacite builds it as an
+  `f64` there and as the integer `1` on nbb (JavaScript has one number type), so
+  the value itself, not only its raw, differs between hosts. This is a rule of
+  the benchmark data only (`raw/leaf-type`); nothing in Dacite calls it, and
+  Dacite's behavior is unchanged. Benchmark data uses integers, or floats with a
+  fraction.
 
-**Novel data (the raw for `resync`).** `raw/novel-size(v1, v2)`: what v2 has
-that a receiver of v1 does not.
+The chunks are a fresh cut. A tree built by edits can split a page differently
+(a 64 KiB blob's stored pages are 2,730 + 1,360 in place of one 4,090 chunk),
+and that difference counts as structure cost, which is fair.
+
+**Novel data (the raw for `resync`).** `raw/novel-size(v1, v2)`: the same
+encoding of what v2 has that a receiver of v1 does not. No dedup: every novel
+occurrence counts.
 
 * A scalar is novel when its value occurs nowhere in v1 (by value: a moved or
-  repeated value is not novel). Each novel value counts once.
+  repeated value is not novel). It costs its literal: an integer 9.
 * A blob or string is **positional**: at a path where v1 has a blob or string
-  too, the bytes that differ plus any added (one flipped byte of a 64 KiB blob
-  is 1 byte). A new string or blob counts whole, unless v1 has that value.
+  too, one literal of the bytes that differ plus any added (tag, length, bytes:
+  one flipped byte of a 64 KiB blob is 6). A new string or blob costs its leaf
+  size whole, unless v1 has that value.
 * Removed data counts nothing.
 
-So the fixtures' changes are: small map, a new 7-byte string; deep map, 9 added
-bytes of a string; vector, one new integer (8); blob, 1 byte; repeated
-subvalues, one new 3-byte string (its key `"kind"` is already held).
+So the fixtures' changes are: small map, a new 7-byte string (12); deep map, 9
+added bytes of a string (14); vector, one new integer (9); blob, 1 byte (6);
+repeated subvalues, one new 3-byte string (8; its key `"kind"` is already held).
 
 **Measures** (integers only, so the JVM and nbb give identical rows):
 
@@ -114,13 +137,13 @@ reachable entries are written to the backend and read back one by one.
 | column | meaning |
 |---|---|
 | `entries` | entries reachable from the root (what is stored; repeated subvalues are one entry) |
-| `raw-bytes` | the raw payload of the fixture (above) |
+| `raw` | the raw payload: the leaf-only encoding (above) |
 | `bytes` | their wire-v1 size, summed. The same on every backend |
 | `excess` | `bytes - raw` |
 | `ovh%` | `excess / raw` (from `ovh-bp`): the overhead of the wire-v1 form |
 | `disk-bytes` | size on disk: the `.edn` files (file store), `data.mdb` (LMDB). `-` for memory |
 | `disk-ovh%` | `(disk-bytes - raw) / raw` (`disk-ovh-bp`) |
-| `flag` | `!` when `ovh%` or `disk-ovh%` is over 100%; `ok` when every figure is under 10% |
+| `flag` | `!` when `ovh%` or `disk-ovh%` is over 100%; `ok` when every figure is under 10%; `edge` (or `edge: dedup won`, when negative) for an edge fixture |
 | `build-ms` | building the value in a memory store: construction and hashing |
 | `write-ms` | `s-put` of every reachable entry into the backend |
 | `read-ms` | `s-get` of every reachable entry from the backend |
@@ -146,7 +169,7 @@ the peer tests; no WebRTC), on a simulated clock. Three transfers per fixture:
 | `entries` | entries the client stored in this transfer |
 | `stored-bytes` | the wire-v1 size of those entries: what the transfer added to the client's store (the disk the value costs the client) |
 | `msgs` | messages on the connection, both directions |
-| `raw-bytes` | the raw payload: `cold`, the whole fixture; `cold-changed`, the whole changed fixture; `resync`, only what is novel to the client (above) |
+| `raw` | `raw-bytes`: `cold`, the whole fixture; `cold-changed`, the whole changed fixture; `resync`, only what is novel to the client (above) |
 | `bytes` | their bytes, both directions (what crosses the wire), connection hellos excluded |
 | `excess` | `bytes - raw` |
 | `ovh%` | `excess / raw` (from `ovh-bp`) |
@@ -157,75 +180,86 @@ the peer tests; no WebRTC), on a simulated clock. Three transfers per fixture:
 
 Under the table: `H` and the p = 0 bytes (above).
 
-## Raw by distinct leaves (base c792616, one run each)
+## Raw as the leaf-only encoding (base c792616, one run each)
 
-The current baseline. Raw is the definition above; the bytes are those of the
-last section of this file (the held-set fix), unchanged. JVM and nbb rows are
-identical in every column but the times and the file store's disk bytes
-(compared from the saved EDN files). The sections after this one are history and
-use the old raw, compact EDN text.
+The current baseline: raw is Dacite's encoding of just the leaves (above), so
+`ovh%` is the tree-and-protocol tax. The bytes are those of the held-set fix (the
+last section of this file), unchanged, plus the new `zero-blob` fixture. JVM and
+nbb rows are identical in every column but the times and the file store's disk
+bytes (compared from the saved EDN files; at smoke scale the storage and wire
+checks enforce it against `dacite.bench.perf-golden`). The sections after this
+one are history and use earlier raws.
 
-Storage, JVM (`clojure -M:bench -- storage`):
-
-```
-fixture             backend  entries  raw-bytes   bytes  excess     ovh%  disk-bytes  disk-ovh%  flag
-small-map           mem           57        168   7,586   7,418   4,415%           -          -     !
-deep-nested-map     mem          492        914  76,281  75,367   8,246%           -          -     !
-large-vector        mem           11     16,000  17,851   1,851    11.6%           -          -
-large-blob          mem           21     65,536  69,248   3,712     5.7%           -          -    ok
-repeated-subvalues  mem           58         85  27,744  27,659  32,540%           -          -     !
-small-map           file          57        168   7,586   7,418   4,415%      20,320    11,995%     !
-deep-nested-map     file         492        914  76,281  75,367   8,246%     205,817    22,418%     !
-large-vector        file          11     16,000  17,851   1,851    11.6%      25,834      61.5%
-large-blob          file          21     65,536  69,248   3,712     5.7%     244,760     273.5%     !
-repeated-subvalues  file          58         85  27,744  27,659  32,540%      72,722    85,455%     !
-small-map           lmdb          57        168   7,586   7,418   4,415%      69,632    41,348%     !
-deep-nested-map     lmdb         492        914  76,281  75,367   8,246%     200,704    21,859%     !
-large-vector        lmdb          11     16,000  17,851   1,851    11.6%      73,728     360.8%     !
-large-blob          lmdb          21     65,536  69,248   3,712     5.7%     176,128     168.8%     !
-repeated-subvalues  lmdb          58         85  27,744  27,659  32,540%     102,400   120,371%     !
-```
-
-(nbb file store disk bytes: 27,471, 284,426, 55,262, 247,586 and 114,328.)
-
-Wire, JVM (`clojure -M:bench -- wire`); nbb is identical but for `ms`:
+Storage, JVM (`clojure -M:bench -- storage`; the build, write and read times are
+left out):
 
 ```
-fixture             phase         entries  stored-bytes  msgs  raw-bytes   bytes  excess      ovh%  flag  saved
-small-map           cold               57         7,586     3        168     545     377    224.4%     !
-small-map           resync              5           978     3          7     548     541    7,729%     !   0.0%
-small-map           cold-changed       58         7,789     3        167     548     381    228.1%     !
-deep-nested-map     cold              492        76,281     3        914   3,591   2,677    292.9%     !
-deep-nested-map     resync            184        32,914     3          9   3,600   3,591   39,900%     !   0.0%
-deep-nested-map     cold-changed      492        76,290     3        923   3,600   2,677    290.0%     !
-large-vector        cold               11        17,851     4     16,000  17,509   1,509      9.4%    ok
-large-vector        resync              5         6,416     3          8   6,698   6,690   83,625%     !  61.8%
-large-vector        cold-changed       11        17,851     4     16,000  17,509   1,509      9.4%    ok
-large-blob          cold               21        69,248     8     65,536  70,010   4,474      6.8%    ok
-large-blob          resync              5         6,714     3          1   7,138   7,137  713,700%     !  89.8%
-large-blob          cold-changed       21        69,248     8     65,536  70,010   4,474      6.8%    ok
-repeated-subvalues  cold               58        27,744     4         85  22,352  22,267   26,196%     !
-repeated-subvalues  resync              7         3,828     3          3   3,735   3,732  124,400%     !  83.4%
-repeated-subvalues  cold-changed       62        28,278     4         88  22,443  22,355   25,403%     !
+fixture             backend  entries        raw   bytes   excess    ovh%  disk-bytes  disk-ovh%             flag
+------------------  -------  -------  ---------  ------  -------  ------  ----------  ---------  ---------------
+small-map           mem           57        264   7,586    7,322  2,773%           -          -                !
+deep-nested-map     mem          492      3,010  76,281   73,271  2,434%           -          -                !
+large-vector        mem           11     16,024  17,851    1,827   11.4%           -          -
+large-blob          mem           21     65,638  69,248    3,610    5.5%           -          -               ok
+zero-blob           mem            8     65,638  13,705  -51,933  -79.1%           -          -  edge: dedup won
+repeated-subvalues  mem           58     39,000  27,744  -11,256  -28.9%           -          -  edge: dedup won
+small-map           file          57        264   7,586    7,322  2,773%      20,320     7,597%                !
+deep-nested-map     file         492      3,010  76,281   73,271  2,434%     205,817     6,738%                !
+large-vector        file          11     16,024  17,851    1,827   11.4%      25,834      61.2%
+large-blob          file          21     65,638  69,248    3,610    5.5%     244,760     272.9%                !
+zero-blob           file           8     65,638  13,705  -51,933  -79.1%      28,569     -56.5%  edge: dedup won
+repeated-subvalues  file          58     39,000  27,744  -11,256  -28.9%      72,722      86.5%  edge: dedup won
+small-map           lmdb          57        264   7,586    7,322  2,773%      69,632    26,276%                !
+deep-nested-map     lmdb         492      3,010  76,281   73,271  2,434%     200,704     6,568%                !
+large-vector        lmdb          11     16,024  17,851    1,827   11.4%      73,728     360.1%                !
+large-blob          lmdb          21     65,638  69,248    3,610    5.5%     176,128     168.3%                !
+zero-blob           lmdb           8     65,638  13,705  -51,933  -79.1%      69,632       6.1%  edge: dedup won
+repeated-subvalues  lmdb          58     39,000  27,744  -11,256  -28.9%     102,400     162.6%  edge: dedup won
+```
+
+(nbb file store disk bytes: 27,471, 284,426, 55,262, 247,586, 29,630 and 114,328.)
+
+Wire, JVM (`clojure -M:bench -- wire`); nbb is identical but for `ms` (left out):
+
+```
+fixture             phase         entries  stored-bytes  msgs        raw   bytes   excess      ovh%             flag  resp-bytes  saved vs cold-changed
+------------------  ------------  -------  ------------  ----  ---------  ------  -------  --------  ---------------  ----------  ---------------------
+small-map           cold               57         7,586     3        264     545      281    106.4%                !         312
+small-map           resync              5           978     3         12     548      536    4,467%                !         315                   0.0%
+small-map           cold-changed       58         7,789     3        267     548      281    105.2%                !         315
+deep-nested-map     cold              492        76,281     3      3,010   3,591      581     19.3%                        3,358
+deep-nested-map     resync            184        32,914     3         14   3,600    3,586   25,614%                !       3,367                   0.0%
+deep-nested-map     cold-changed      492        76,290     3      3,019   3,600      581     19.2%                        3,367
+large-vector        cold               11        17,851     4     16,024  17,509    1,485      9.3%               ok      17,276
+large-vector        resync              5         6,416     3          9   6,698    6,689   74,322%                !       6,465                  61.8%
+large-vector        cold-changed       11        17,851     4     16,024  17,509    1,485      9.3%               ok      17,276
+large-blob          cold               21        69,248     8     65,638  70,010    4,372      6.7%               ok      69,777
+large-blob          resync              5         6,714     3          6   7,138    7,132  118,867%                !       6,905                  89.8%
+large-blob          cold-changed       21        69,248     8     65,638  70,010    4,372      6.7%               ok      69,777
+zero-blob           cold                8        13,705     3     65,638  13,956  -51,682    -78.7%  edge: dedup won      13,723
+zero-blob           resync              5         5,355     3          6   5,779    5,773   96,217%             edge       5,546                  66.5%
+zero-blob           cold-changed        9        16,973     4     65,638  17,267  -48,371    -73.7%  edge: dedup won      17,034
+repeated-subvalues  cold               58        27,744     4     39,000  22,352  -16,648    -42.7%  edge: dedup won      22,119
+repeated-subvalues  resync              7         3,828     3          8   3,735    3,727   46,588%             edge       3,502                  83.4%
+repeated-subvalues  cold-changed       62        28,278     4     39,017  22,443  -16,574    -42.5%  edge: dedup won      22,210
 H = 290 B (the smallest cold read, [0]; hellos excluded). Asking again for a held root (p = 0): 0 B.
 ```
 
 Reading it:
 
-* **No negative overhead.** The vector was -16.6% against decimal text and is
-  now 9.4% over its 16,000 raw bytes (1,509 bytes of hashes, measures and
-  framing over 2,000 integers). Repeated subvalues were -23.7% and are now
-  26,196%: 600 references to 5 small maps whose distinct leaves are 85 bytes.
-  The structure of the vector of 600 is the cost, which the old raw hid.
-* **Bulk values are near raw:** vector 9.4%, blob 6.8% cold; stored 11.6% and
-  5.7%.
-* **Small and nested maps are far over** (224% to 8,246%): a few hundred bytes
-  of leaves in dozens of entries, each with a 32-byte hash and a 128-byte
-  measure state. The spec's tiny-value regime judges these by absolute bytes,
-  not `ovh%`.
-* **Resyncs** cost 3.6 to 7.1 KB for 1 to 9 novel bytes; `excess` is the number
-  to watch there. `H` is 290 bytes: the small map's resync is 1.9 times `H`, the
-  others 12 to 25 times.
+* **Realistic data first.** The nested map is 19% over raw on the wire (3,591
+  against 3,010 of leaves) and 2,434% stored: a nested map sent whole is cheap,
+  but 492 entries on disk each carry a hash and a measure state. The small map
+  is 106% on the wire and 2,773% stored. Bulk values are close to raw: vector
+  9.3% (11.4% stored), blob 6.7% (5.5% stored).
+* **Small edits are the other lever.** Resyncs cost 3.6 to 7.1 KB for 6 to 14
+  bytes of novel leaves (25,614% and up): the same two pages re-sent per edit
+  (the section below). `H` is 290 bytes. `excess` is the number to watch.
+* **Edge fixtures are not targets.** The zero blob (16 identical pages) and the
+  repeated subvalues (600 references to 5 maps) are sent once by shared hashes,
+  so Dacite is below the leaf-only raw: -78.7% and -42.7% cold, -79.1% and
+  -28.9% stored (`edge: dedup won`). Their resync rows are flagged `edge`. A
+  check pins that the zero blob goes negative, and that every other fixture
+  sends at least its raw (`raw-is-below-bytes-except-on-edge-fixtures`).
 
 ### Why a one-element edit re-sends two pages
 
@@ -242,9 +276,9 @@ seen by listing the entries reachable from the new root and not the old
   sibling leaf) sits in the digit's body. Changing one ref re-sends that
   sibling's 2.7 KB of data, which the client already has.
 * 50,000 integers: the parent digit is a pointer page of **85 refs** plus one
-  inline item (2,882 bytes). Refs are packed up to the 4 KiB page budget, not to
-  32 children (the comment at `dacite.peer.frame/max-node-item-bytes` says at
-  most 32). One of the 85 refs changed; the other 84 are re-sent.
+  inline item (2,882 bytes). Refs are packed up to the 4 KiB page budget (up to
+  127 in one run), not to 32 children; this is deliberate (M1.1a item 5), and
+  the comments that said 32 are corrected. One of the 85 refs changed; the other 84 are re-sent.
 
 At 50,000 the edit makes 6 new entries (three spine levels), 6,550 stored bytes,
 6,636 on the wire. Either way a sparse edit costs about one leaf page plus one parent page

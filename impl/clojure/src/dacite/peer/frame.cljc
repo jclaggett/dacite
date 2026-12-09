@@ -60,8 +60,11 @@
    follows the wire size; the page's own fields (its measure and type) are
    under 400 more. The largest seen, over strings, blobs, ints, mixes of
    one-byte kinds in groups of one to three, nested vectors and maps, is
-   about 4 200. A spine or bitmap page holds at most 32 refs of 33 bytes
-   and a measure. `min-max-frame` must leave room for this, its item header
+   about 4 200. A HAMT bitmap page holds at most 32 refs of 33 bytes and a
+   measure; a finger-tree digit or node of refs fills to the same 4096-byte
+   budget (a run of refs is 32 bytes a ref, so up to 127; 85 measured in a
+   50,000-element vector, docs/design/perf-baseline.md), so it is under the
+   bound too. `min-max-frame` must leave room for this, its item header
    and the envelope. Tests keep it true (the property test, the one-byte
    mixes, and `(<= (+ page-budget 400) max-node-item-bytes)`)."
   5000)
