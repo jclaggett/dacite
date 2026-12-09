@@ -262,7 +262,6 @@ blob-vector         cold-changed        5         4,241     3      3,506   3,787
 repeated-subvalues  cold               58        27,744     4     40,800  22,352  -18,448    -45.2%  edge: dedup won      22,119
 repeated-subvalues  resync              7         3,828     3          8   3,735    3,727   46,588%             edge       3,502                  83.4%
 repeated-subvalues  cold-changed       62        28,278     4     40,817  22,443  -18,374    -45.0%  edge: dedup won      22,210
-H = 290 B (the sma  est cold rea   [0]; h  los excluded   Ask  g again f   a hel  root (p   0): 0 B
 H = 290 B (the smallest cold read, [0]; hellos excluded). Asking again for a held root (p = 0): 0 B.
 ```
 
