@@ -10,20 +10,21 @@ rot, and asserts no timing).
 From the repository root (nbb; memory, file and LMDB stores):
 
 ```bash
-npm run bench:storage     # about 7 s
-npm run bench:wire        # about 17 s
+npm run bench:storage     # about 5 min
+npm run bench:wire        # about 7 min
 ```
 
 On the JVM (the same fixtures and code; LMDB through `lmdbjava`):
 
 ```bash
 cd impl/clojure
-clojure -M:bench -- all                         # about 4 s
+clojure -M:bench -- all                         # about 70 s
 clojure -M:bench -- storage
 clojure -M:bench -- wire --only vector,blob     # fixtures whose name contains one of these
 ```
 
-Options: `storage`, `wire` or `all` (the default); `--scale full|smoke` (default
+The realistic fixtures' streams (64 syncs each, below) take most of the time;
+`--only` narrows a run. Options: `storage`, `wire` or `all` (the default); `--scale full|smoke` (default
 `full`); `--only A,B`; `--out DIR`; `--no-save`. A full run first runs the smoke
 scale once, to warm the host. If LMDB cannot open (nbb without its addon), its
 rows say `skipped` and the reason is printed under the table.
@@ -50,15 +51,23 @@ values on every host and every run):
 | `string-vector` | 500 distinct 3-character strings | `assoc` the middle element with `"changed"` |
 | `blob-vector` | 500 distinct 3-byte blobs | `assoc` the middle element with another 3-byte blob |
 | `repeated-subvalues` (edge) | a vector of 600 items drawn from 5 distinct maps | `conj` one more item |
+| `records` | 100 log records, each a map of 8 fields (id, timestamp, level, service, message, a latency float, status, an ok bool) | one scattered leaf replaced by a fresh one |
+| `text-document` | 300 lines of 30 to 80 characters (every eighth empty), a vector of strings drawn from a 40-word vocabulary (so words repeat more than in real prose; fine for raw, which does not dedup) | the same |
+| `time-series` | a metric: names, a start, a step and 2,000 floats (a seeded random walk) in one vector | the same |
+| `nested-config` | an application config: server and logging sections, 8 feature flags, 24 services (nested maps, vectors of ports and tags; smoke: 1 service, so the smoke rows cover the services subtree) | the same |
+
+**Realistic fixtures** (`perf/realistic-fixtures`) are the targets (spec
+revision e). Their text is lowercase ASCII and their floats have a fraction, so
+they are the same values on the JVM and nbb (a check pins their raw sizes and
+hashes). Their change is one scattered edit from the novelty generator (below),
+and each also has a stream of 64 single scattered edits (smoke: 2).
 
 **Edge fixtures.** `zero-blob` and `repeated-subvalues` repeat their data on
 purpose, and Dacite stores and sends repeats once (shared hashes), which raw
 does not model. They are sanity checks: excluded from targets, flagged `edge` in
 the tables (`edge: dedup won` where the overhead is negative, meaning Dacite sent
 less than the leaves). A check pins that the zero blob goes negative, and that
-every other fixture sends at least its raw. Realistic fixtures (records and
-logs, text, numeric time series, nested config) come in a later PR. Spec
-revision (e).
+every other fixture sends at least its raw. Spec revision (e).
 
 ## Raw payload and overhead
 
@@ -88,15 +97,23 @@ which supersedes (a) and (d); `dacite.bench.raw`.)
   4,096): the sum of the encoded sizes of the chunk items, each a run with a
   6-byte header (4,090 bytes of a blob, at most 4,086 bytes of whole characters
   of a string). A 64 KiB blob is 16 items of 4,096 and one of 102: 65,638.
-* **A homogeneous run**: a non-empty vector of one leaf type, all integers
-  (`i64`), all floats (`f64`), all strings (`string`) or all blobs (`blob`),
-  is the sum of the encoded sizes of its `lit/chunk-run` items, which is how
-  Dacite stores it: 2,000 integers are 16,024 (four pages); 500 distinct
-  3-character strings are one run of 6 + 500 x (4 + 3) = 3,506. Counted as
-  standalone literals instead (8 each), those 500 strings were 4,000, more
-  than the 3,787 bytes a cold read sends.
-* **Maps and mixed vectors** are the sum of the encoded sizes of each leaf,
-  keys included (`{"a" 1}` is 6 + 9). A vector of one element is one literal.
+* **A vector is cut into maximal runs of one leaf type** (integers, floats,
+  bools, nulls, strings or blobs; a map or vector element ends a run), the way
+  Dacite's `rle-lits` groups a vector's elements. A run of two or more is the
+  sum of the encoded sizes of its `lit/chunk-run` items: a 6-byte run header
+  per chunk, then 8 bytes an integer or float, 1 byte a bool, nothing for a
+  null, and 4 bytes of length plus the bytes of each string or blob. A run of
+  one is that leaf's literal. 2,000 integers are 16,024 (four pages); 500
+  distinct 3-character strings are 6 + 500 x (4 + 3) = 3,506; those strings
+  and one integer are 3,515; 250 strings then 250 blobs are two runs, 3,512;
+  1,000 bools are 1,006. Equal values in a run each count (the `repeat` form is
+  dedup, which raw leaves out), so 300 nulls are 6.
+* **Bools are not bit-packed.** A run of bools is one byte each in Dacite's
+  encoding (`encode-lit-bytes` of a `run` of `bool`; the decoder reads a byte
+  per value). Counted as standalone literals (2 each), 1,000 bools were 2,000
+  raw against 1,287 sent (-35.7%); as a run they are 1,006 (+27.9%).
+* **Maps** are the sum of their keys and values, each as above
+  (`{"a" 1}` is 6 + 9).
 * A whole-number float (`1.0`) is refused on the JVM. Dacite builds it as an
   `f64` there and as the integer `1` on nbb (JavaScript has one number type), so
   the value itself, not only its raw, differs between hosts. This is a rule of
@@ -123,6 +140,33 @@ occurrence counts.
 So the fixtures' changes are: small map, a new 7-byte string (12); deep map, 9
 added bytes of a string (14); vector, one new integer (9); blob, 1 byte (6);
 repeated subvalues, one new 3-byte string (8; its key `"kind"` is already held).
+
+**Novelty generator** (`dacite.bench.novelty`, design section 2). From plain
+data V it derives V' whose novel data is exactly known:
+
+* **Slots**: the eligible leaves, in a fixed order (depth first, map keys
+  sorted): integers, floats, and strings of 6 or more UTF-8 bytes. Map keys,
+  short strings, bools, nulls and blobs are never replaced, so the shape stays.
+* **Fresh leaves** have the same type and encoded size as the leaf they
+  replace and come from ranges no fixture uses: integers from 2^40, floats from
+  2^40 + 0.5, strings of `~` and capital letters (fixture text is lowercase), so
+  a fresh string differs from the old one in every byte. A replaced integer is
+  9 novel bytes, a replaced string of n bytes 5 + n.
+* `derive-novel` replaces `k = max(1, round(L x p))` of the L slots (p in parts
+  per million, or `:k`), `:scattered` (a seeded partial Fisher-Yates shuffle)
+  or `:clustered` (k adjacent slots from a seeded start). `check-novelty`
+  checks the multisets (`ms(V') - ms(V)` is the fresh leaves, `ms(V) - ms(V')`
+  is k leaves), that no fresh leaf is in V, that raw is unchanged, and that
+  the computed novel raw equals `raw/novel-size`.
+* `op-stream` is Experiment B's `replace-scattered` with a sync after every
+  operation (N = 1): each operation replaces one more scattered slot (each slot
+  at most once), one version per operation. A version is made with
+  `v/assoc-in` on the previous Dacite value, as an application would make it;
+  Dacite values are canonical, so it has the same hash as the version built
+  from scratch. K = 64 operations at full scale (smoke: 2). The spec's K = 256
+  is for the full N grid (PR 4); with N = 1 every operation is its own sync, so
+  64 already gives the per-operation cost, and 256 made the nbb run take about
+  an hour.
 
 **Measures** (integers only, so the JVM and nbb give identical rows):
 
@@ -157,6 +201,12 @@ reachable entries are written to the backend and read back one by one.
 | `write-ms` | `s-put` of every reachable entry into the backend |
 | `read-ms` | `s-get` of every reachable entry from the backend |
 
+The `phase` column: `cold` is the row above. In memory (the stored bytes are
+the same on every backend) two more rows say what a change adds to a store that
+holds the value: `edit`, the changed value stored after it (new entries and
+their bytes, against what is novel in it), and for a realistic fixture
+`stream x64`, every version of its stream stored in turn (sums).
+
 `entries` and `bytes` are exact and do not change between runs or hosts unless
 the format or the paging changes. The times are for one run on one machine:
 expect noise of tens of percent on the small rows.
@@ -172,6 +222,9 @@ the peer tests; no WebRTC), on a simulated clock. Three transfers per fixture:
   on the same connection and holding the old value, asks for the new root.
 * `cold-changed`: the changed value into a second, empty client. The reference
   for `resync`.
+* `stream x64` (realistic fixtures): a third client reads the value cold (not
+  counted), then asks for every version of the stream in turn: the sums of
+  every counter, against the sum of what each operation made novel.
 
 | column | meaning |
 |---|---|
@@ -189,9 +242,215 @@ the peer tests; no WebRTC), on a simulated clock. Three transfers per fixture:
 
 Under the table: `H` and the p = 0 bytes (above).
 
-## Raw as the leaf-only encoding (base c792616, one run each)
+## Headline: cold ovh% and bytes per edit, per fixture (one JVM run each)
 
-The current baseline: raw is Dacite's encoding of just the leaves (above), so
+Jonathan's decision on the review's P2-1: "worst = highest ovh%" always picked
+the tiniest edit, so the headline of each fixture now shows two numbers:
+
+* **cold ovh%**: the overhead of its cold send (storage: the memory row; wire:
+  the cold read), the bulk case.
+* **bytes per edit**, as **mean / max**: the mean is the total bytes over the
+  total edits, and the max is the largest bytes of one edit, across its `edit`
+  (storage) or `resync` (wire) and its stream (a stream's per-operation
+  maximum is `:max-op-bytes`).
+
+The wire headline also shows **packets per edit**, `ceil(bytes per edit /
+payload)`, for Dacite and for raw side by side (mean / max). The payload is
+configurable with `--payload BYTES` and defaults to 1,200 B (WebRTC data
+channels). **Target: a single-value edit fits in one packet.** Today no
+realistic fixture meets it on the wire: one edit takes 3 to 7 packets, where
+raw's novel bytes fit in one.
+
+Edge fixtures are left out. Every run prints these two tables under the full
+per-row tables (`perf/headline-rows`) and saves them in the EDN file
+(`:headline`). Storage counts the memory row and its `edit` and `stream`
+(stored bytes; disk sizes vary by host and are not in the headline). JVM and
+nbb rows, and the headline, are identical but for the times and the file
+store's disk bytes (compared from the saved EDN files; at smoke scale the
+checks enforce the rows against `dacite.bench.perf-golden`).
+
+Storage, headline:
+
+```
+== storage headline ==
+fixture          cold ovh%  bytes/edit mean / max
+---------------  ---------  ---------------------
+small-map           2,773%              978 / 978
+deep-nested-map     2,434%        32,914 / 32,914
+large-vector         11.4%          6,416 / 6,416
+large-blob            5.5%          6,714 / 6,714
+string-vector        21.0%          3,943 / 3,943
+blob-vector          21.0%          3,939 / 3,939
+records             887.4%          4,388 / 4,569
+text-document        14.4%          4,474 / 6,330
+time-series          35.2%          5,485 / 7,236
+nested-config       1,164%          2,873 / 3,389
+Per fixture: the overhead of its cold send, and the bytes per edit (mean and max across its edit and its stream). Edge fixtures excluded.
+```
+
+Wire, headline:
+
+```
+== wire headline ==
+fixture          cold ovh%  bytes/edit mean / max  packets/edit mean / max (1,200 B)  raw packets/edit mean / max
+---------------  ---------  ---------------------  ---------------------------------  ---------------------------
+small-map           106.4%              548 / 548                              1 / 1                        1 / 1
+deep-nested-map      19.3%          3,600 / 3,600                              3 / 3                        1 / 1
+large-vector          9.3%          6,698 / 6,698                              6 / 6                        1 / 1
+large-blob            6.7%          7,138 / 7,138                              6 / 6                        1 / 1
+string-vector         8.0%          3,791 / 3,791                              4 / 4                        1 / 1
+blob-vector           8.0%          3,787 / 3,787                              4 / 4                        1 / 1
+records              45.4%          4,190 / 4,214                              4 / 4                        1 / 1
+text-document        10.4%          4,763 / 6,612                              4 / 6                        1 / 1
+time-series          16.6%          5,915 / 7,666                              5 / 7                        1 / 1
+nested-config        32.6%          2,511 / 3,536                              3 / 3                        1 / 1
+Per fixture: the overhead of its cold send, and the bytes per edit (mean and max across its re-sync and its stream). Packets per edit = ceil(bytes per edit / 1,200 B), for Dacite and for raw. Target: a single-value edit fits in one packet. Edge fixtures excluded.
+```
+
+The realistic fixtures are the targets; the others are kept for history.
+
+Storage, JVM (`clojure -M:bench -- storage`; the build, write and read times are
+left out):
+
+```
+fixture             backend  phase       entries  raw-bytes    bytes   excess      ovh%  disk-bytes  disk-ovh%             flag
+------------------  -------  ----------  -------  ---------  -------  -------  --------  ----------  ---------  ---------------
+small-map           mem      cold             57        264    7,586    7,322    2,773%           -          -                !
+small-map           mem      edit              5         12      978      966    8,050%           -          -                !
+deep-nested-map     mem      cold            492      3,010   76,281   73,271    2,434%           -          -                !
+deep-nested-map     mem      edit            184         14   32,914   32,900  235,000%           -          -                !
+large-vector        mem      cold             11     16,024   17,851    1,827     11.4%           -          -
+large-vector        mem      edit              5          9    6,416    6,407   71,189%           -          -                !
+large-blob          mem      cold             21     65,638   69,248    3,610      5.5%           -          -               ok
+large-blob          mem      edit              5          6    6,714    6,708  111,800%           -          -                !
+zero-blob           mem      cold              8     65,638   13,705  -51,933    -79.1%           -          -  edge: dedup won
+zero-blob           mem      edit              5          6    5,355    5,349   89,150%           -          -             edge
+string-vector       mem      cold              5      3,506    4,241      735     21.0%           -          -
+string-vector       mem      edit              3         11    3,943    3,932   35,745%           -          -                !
+blob-vector         mem      cold              5      3,506    4,241      735     21.0%           -          -
+blob-vector         mem      edit              3          8    3,939    3,931   49,138%           -          -                !
+repeated-subvalues  mem      cold             58     40,800   27,744  -13,056    -32.0%           -          -  edge: dedup won
+repeated-subvalues  mem      edit              7          8    3,828    3,820   47,750%           -          -             edge
+records             mem      cold          1,169     18,561  183,267  164,706    887.4%           -          -                !
+records             mem      edit              7          9    4,325    4,316   47,956%           -          -                !
+records             mem      stream x64      467        871  280,895  280,024   32,150%           -          -                !
+text-document       mem      cold             15     15,997   18,307    2,310     14.4%           -          -
+text-document       mem      edit              5         60    6,330    6,270   10,450%           -          -                !
+text-document       mem      stream x64      269      3,926  284,488  280,562    7,146%           -          -                !
+time-series         mem      cold             40     16,153   21,832    5,679     35.2%           -          -
+time-series         mem      edit              8          9    4,347    4,338   48,200%           -          -                !
+time-series         mem      stream x64      530        576  352,204  351,628   61,047%           -          -                !
+nested-config       mem      cold            781     10,131  128,040  117,909    1,164%           -          -                !
+nested-config       mem      edit             14          9    3,237    3,228   35,867%           -          -                !
+nested-config       mem      stream x64      811      1,003  183,513  182,510   18,196%           -          -                !
+small-map           file     cold             57        264    7,586    7,322    2,773%      20,320     7,597%                !
+deep-nested-map     file     cold            492      3,010   76,281   73,271    2,434%     205,817     6,738%                !
+large-vector        file     cold             11     16,024   17,851    1,827     11.4%      25,834      61.2%
+large-blob          file     cold             21     65,638   69,248    3,610      5.5%     244,760     272.9%                !
+zero-blob           file     cold              8     65,638   13,705  -51,933    -79.1%      28,569     -56.5%  edge: dedup won
+string-vector       file     cold              5      3,506    4,241      735     21.0%       4,714      34.5%
+blob-vector         file     cold              5      3,506    4,241      735     21.0%       8,064     130.0%                !
+repeated-subvalues  file     cold             58     40,800   27,744  -13,056    -32.0%      72,722      78.2%  edge: dedup won
+records             file     cold          1,169     18,561  183,267  164,706    887.4%     484,513     2,510%                !
+text-document       file     cold             15     15,997   18,307    2,310     14.4%      21,949      37.2%
+time-series         file     cold             40     16,153   21,832    5,679     35.2%      41,580     157.4%                !
+nested-config       file     cold            781     10,131  128,040  117,909    1,164%     341,663     3,272%                !
+small-map           lmdb     cold             57        264    7,586    7,322    2,773%      69,632    26,276%                !
+deep-nested-map     lmdb     cold            492      3,010   76,281   73,271    2,434%     200,704     6,568%                !
+large-vector        lmdb     cold             11     16,024   17,851    1,827     11.4%      73,728     360.1%                !
+large-blob          lmdb     cold             21     65,638   69,248    3,610      5.5%     176,128     168.3%                !
+zero-blob           lmdb     cold              8     65,638   13,705  -51,933    -79.1%      69,632       6.1%  edge: dedup won
+string-vector       lmdb     cold              5      3,506    4,241      735     21.0%      53,248     1,419%                !
+blob-vector         lmdb     cold              5      3,506    4,241      735     21.0%      53,248     1,419%                !
+repeated-subvalues  lmdb     cold             58     40,800   27,744  -13,056    -32.0%     102,400     151.0%  edge: dedup won
+records             lmdb     cold          1,169     18,561  183,267  164,706    887.4%     421,888     2,173%                !
+text-document       lmdb     cold             15     15,997   18,307    2,310     14.4%      73,728     360.9%                !
+time-series         lmdb     cold             40     16,153   21,832    5,679     35.2%      90,112     457.9%                !
+nested-config       lmdb     cold            781     10,131  128,040  117,909    1,164%     319,488     3,054%                !
+```
+
+(nbb file store disk bytes: 27,471, 284,426, 55,262, 247,586, 29,630, 5,300,
+8,650, 114,328, 683,030, 23,825, 46,727 and 469,646.)
+
+Wire, JVM (`clojure -M:bench -- wire`); nbb is identical but for `ms` (left out):
+
+```
+fixture             phase         entries  stored-bytes  msgs  raw-bytes    bytes   excess      ovh%             flag  resp-bytes  saved vs cold-changed
+------------------  ------------  -------  ------------  ----  ---------  -------  -------  --------  ---------------  ----------  ---------------------
+small-map           cold               57         7,586     3        264      545      281    106.4%                !         312
+small-map           resync              5           978     3         12      548      536    4,467%                !         315                   0.0%
+small-map           cold-changed       58         7,789     3        267      548      281    105.2%                !         315
+deep-nested-map     cold              492        76,281     3      3,010    3,591      581     19.3%                        3,358
+deep-nested-map     resync            184        32,914     3         14    3,600    3,586   25,614%                !       3,367                   0.0%
+deep-nested-map     cold-changed      492        76,290     3      3,019    3,600      581     19.2%                        3,367
+large-vector        cold               11        17,851     4     16,024   17,509    1,485      9.3%               ok      17,276
+large-vector        resync              5         6,416     3          9    6,698    6,689   74,322%                !       6,465                  61.8%
+large-vector        cold-changed       11        17,851     4     16,024   17,509    1,485      9.3%               ok      17,276
+large-blob          cold               21        69,248     8     65,638   70,010    4,372      6.7%               ok      69,777
+large-blob          resync              5         6,714     3          6    7,138    7,132  118,867%                !       6,905                  89.8%
+large-blob          cold-changed       21        69,248     8     65,638   70,010    4,372      6.7%               ok      69,777
+zero-blob           cold                8        13,705     3     65,638   13,956  -51,682    -78.7%  edge: dedup won      13,723
+zero-blob           resync              5         5,355     3          6    5,779    5,773   96,217%             edge       5,546                  66.5%
+zero-blob           cold-changed        9        16,973     4     65,638   17,267  -48,371    -73.7%  edge: dedup won      17,034
+string-vector       cold                5         4,241     3      3,506    3,787      281      8.0%               ok       3,554
+string-vector       resync              3         3,943     3         11    3,791    3,780   34,364%                !       3,558                   0.0%
+string-vector       cold-changed        5         4,245     3      3,510    3,791      281      8.0%               ok       3,558
+blob-vector         cold                5         4,241     3      3,506    3,787      281      8.0%               ok       3,554
+blob-vector         resync              3         3,939     3          8    3,787    3,779   47,238%                !       3,554                   0.0%
+blob-vector         cold-changed        5         4,241     3      3,506    3,787      281      8.0%               ok       3,554
+repeated-subvalues  cold               58        27,744     4     40,800   22,352  -18,448    -45.2%  edge: dedup won      22,119
+repeated-subvalues  resync              7         3,828     3          8    3,735    3,727   46,588%             edge       3,502                  83.4%
+repeated-subvalues  cold-changed       62        28,278     4     40,817   22,443  -18,374    -45.0%  edge: dedup won      22,210
+records             cold            1,169       183,267     4     18,561   26,990    8,429     45.4%                       26,757
+records             resync              7         4,325     3          9    4,208    4,199   46,656%                !       3,975                  84.4%
+records             cold-changed    1,171       183,520     4     18,561   26,990    8,429     45.4%                       26,757
+records             stream x64        467       280,895   192        871  268,114  267,243   30,682%                !     253,202
+text-document       cold               15        18,335     4     15,997   17,663    1,666     10.4%                       17,430
+text-document       resync              5         6,330     3         60    6,612    6,552   10,920%                !       6,379                  62.6%
+text-document       cold-changed       15        18,335     4     15,997   17,663    1,666     10.4%                       17,430
+text-document       stream x64        269       284,824   192      3,926  302,973  299,047    7,617%                !     288,061
+time-series         cold               40        21,832     4     16,153   18,833    2,680     16.6%                       18,600
+time-series         resync              8         4,347     3          9    4,882    4,873   54,144%                !       4,649                  74.1%
+time-series         cold-changed       40        21,832     4     16,153   18,833    2,680     16.6%                       18,600
+time-series         stream x64        530       352,204   192        576  379,584  379,008   65,800%                !     364,672
+nested-config       cold              781       128,040     3     10,131   13,438    3,307     32.6%                       13,205
+nested-config       resync             14         3,237     3          9    3,134    3,125   34,722%                !       2,901                  76.7%
+nested-config       cold-changed      781       128,040     3     10,131   13,438    3,307     32.6%                       13,205
+nested-config       stream x64        811       183,513   192      1,003  160,085  159,082   15,861%                !     145,173
+H = 290 B (the smallest cold read, [0]; hellos excluded). Asking again for a held root (p = 0): 0 B.
+```
+
+Reading it:
+
+* **Every worst row is a small edit.** For the realistic fixtures one
+  scattered edit costs 3.1 to 6.6 KB on the wire for 9 to 60 bytes of novel
+  leaves (10,920% to 46,656%), and 3.2 to 6.3 KB stored. The time series is
+  worst in its stream: 64 edits, a sync after each, cost 379,584 bytes on the
+  wire (5,931 a sync) for 576 bytes of novel floats (65,800%), because the
+  scattered edits touch different leaf pages and their parents each time.
+* **Per sync, a stream costs about one edit**: records 4,189 bytes a sync on
+  the wire (one edit: 4,208), text 4,734 (6,612), time series 5,931 (4,882),
+  config 2,501 (3,134). The time series is the exception: its stream costs
+  more per sync (5,931 B) than its single resync (4,882 B), plausibly because
+  the stream's edits land on different pages and change floats with different
+  digits, and the stream is the time series's worst row. 64 syncs cost 10 to 20 times a cold read (records
+  268 KB against 27 KB; time series 380 KB against 19 KB). Stored, a stream adds
+  2.9 to 5.5 KB a version.
+* **Cold sends of realistic data**: text 10.4% on the wire (14.4% stored), time
+  series 16.6% (35.2%), nested config 32.6% (1,164%), records 45.4% (887%).
+  Maps are the storage lever: 100 records are 1,169 entries, the config 781.
+* **The older fixtures are unchanged** from #94 in every row (the segmented
+  runs do not change them); their worst rows are their resyncs and edits.
+* **Mixed and bool vectors are above raw now** (not fixtures; checked in
+  `mixed-and-bool-vectors-stay-above-raw` and pinned in
+  `raw-is-the-leaf-only-encoding`): 500 strings and an integer 3,515 raw
+  against 3,796 sent cold (+8.0%), 250 strings then 250 blobs 3,512 against
+  3,793 (+8.0%), 1,000 bools 1,006 against 1,287 (+27.9%). They were -4.8%,
+  -5.0% and -35.7%.
+
+## Raw as the leaf-only encoding (base c792616, one run each; history)
+
+The baseline of #94: raw is Dacite's encoding of just the leaves (above), so
 `ovh%` is the tree-and-protocol tax. The bytes are those of the held-set fix (the
 last section of this file), unchanged, plus the new `zero-blob` fixture. JVM and
 nbb rows are identical in every column but the times and the file store's disk

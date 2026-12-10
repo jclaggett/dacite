@@ -77,21 +77,34 @@
     (if (some neg? (remove nil? bps)) "edge: dedup won" "edge")
     (apply perf/overhead-flag bps)))
 
+(defn- phase-name
+  "A measure's phase as printed: a stream with its count of operations."
+  [phase m]
+  (if (:ops m) (str phase " x" (:ops m)) phase))
+
 (defn storage-table [rows]
   (str
-   (table ["fixture" "backend" "entries" "raw-bytes" "bytes" "excess" "ovh%" "disk-bytes" "disk-ovh%" "flag"
+   (table ["fixture" "backend" "phase" "entries" "raw-bytes" "bytes" "excess" "ovh%" "disk-bytes" "disk-ovh%" "flag"
            "build-ms" "write-ms" "read-ms"]
-          (for [r rows]
-            (if (:skipped r)
-              [(:fixture r) (:backend r) "skipped" "-" "-" "-" "-" "-" "-" "" "-" "-" "-"]
-              [(:fixture r) (:backend r) (fmt-int (:entries r)) (fmt-int (:raw-bytes r))
+          (for [r rows
+                [phase x] (cons ["cold" r] (keep (fn [k] (when-let [m (get r k)] [(name k) m])) [:edit :stream]))]
+            (cond
+              (:skipped r) [(:fixture r) (:backend r) phase "skipped" "-" "-" "-" "-" "-" "-" "" "-" "-" "-"]
+              (= phase "cold")
+              [(:fixture r) (:backend r) phase (fmt-int (:entries r)) (fmt-int (:raw-bytes r))
                (fmt-int (:bytes r)) (fmt-int (:excess r)) (fmt-bp (:ovh-bp r))
                (fmt-int (:disk-bytes r)) (fmt-bp (:disk-ovh-bp r))
                (flag (:fixture r) (:ovh-bp r) (:disk-ovh-bp r))
-               (fmt-ms (:build-ms r)) (fmt-ms (:write-ms r)) (fmt-ms (:read-ms r))]))
-          2)
+               (fmt-ms (:build-ms r)) (fmt-ms (:write-ms r)) (fmt-ms (:read-ms r))]
+              :else
+              [(:fixture r) (:backend r) (phase-name phase x) (fmt-int (:entries x)) (fmt-int (:raw-bytes x))
+               (fmt-int (:bytes x)) (fmt-int (:excess x)) (fmt-bp (:ovh-bp x)) "-" "-"
+               (flag (:fixture r) (:ovh-bp x)) "-" "-" "-"]))
+          3)
    (apply str (for [[be reason] (distinct (keep (fn [r] (when (:skipped r) [(:backend r) (:skipped r)])) rows))]
                 (str "\nskipped " be ": " reason)))
+   "\nedit: the changed value stored after the value (bytes added); stream xN: N single edits,"
+   " each version stored in turn (sums). Memory only: wire-v1 bytes are the same on every backend."
    "\n" legend))
 
 (defn wire-table [rows]
@@ -99,9 +112,10 @@
    (table ["fixture" "phase" "entries" "stored-bytes" "msgs" "raw-bytes" "bytes" "excess" "ovh%" "flag"
            "resp-bytes" "ms" "saved vs cold-changed"]
           (for [r rows
-                phase [:cold :resync :cold-changed]
-                :let [x (get r phase)]]
-            [(:fixture r) (name phase) (fmt-int (:entries x)) (fmt-int (:stored-bytes x)) (fmt-int (:msgs x))
+                phase [:cold :resync :cold-changed :stream]
+                :let [x (get r phase)]
+                :when x]
+            [(:fixture r) (phase-name (name phase) x) (fmt-int (:entries x)) (fmt-int (:stored-bytes x)) (fmt-int (:msgs x))
              (fmt-int (:raw-bytes x)) (fmt-int (:bytes x)) (fmt-int (:excess x)) (fmt-bp (:ovh-bp x))
              (flag (:fixture r) (:ovh-bp x))
              (fmt-int (:resp-bytes x)) (fmt-ms (:ms x))
@@ -111,7 +125,35 @@
      (str "\nH = " (fmt-int (:h r)) " B (the smallest cold read, [0]; hellos excluded)."
           " Asking again for a held root (p = 0): "
           (str/join ", " (distinct (map #(fmt-int (:p0-bytes %)) rows))) " B."))
+   "\nresync: the changed value (for a realistic fixture, one scattered edit); stream xN: N single"
+   " scattered edits, a sync after each (sums)."
    "\n" legend))
+
+(defn- fmt-pair [a b] (str (fmt-int a) " / " (fmt-int b)))
+
+(defn headline-table
+  "The headline (`perf/headline-rows`): per target fixture, the cold ovh% and
+   the bytes per edit (mean / max). Wire adds packets per edit
+   (ceil(bytes / payload), `payload` bytes per packet) for Dacite and for raw,
+   side by side, mean / max."
+  ([kind headline] (headline-table kind headline perf/default-payload))
+  ([kind headline payload]
+   (let [wire? (= kind :wire)
+         header (cond-> ["fixture" "cold ovh%" "bytes/edit mean / max"]
+                  wire? (into [(str "packets/edit mean / max (" (fmt-int payload) " B)")
+                               "raw packets/edit mean / max"]))
+         rows (for [h headline]
+                (cond-> [(:fixture h) (fmt-bp (:cold-ovh-bp h))
+                         (fmt-pair (:bytes-per-edit h) (:max-bytes-per-edit h))]
+                  wire? (conj (fmt-pair (:packets-per-edit h) (:max-packets-per-edit h))
+                              (fmt-pair (:raw-packets-per-edit h) (:raw-max-packets-per-edit h)))))]
+     (str (table header rows 1)
+          "\nPer fixture: the overhead of its cold send, and the bytes per edit (mean and max across its "
+          (if wire? "re-sync" "edit") " and its stream)."
+          (when wire?
+            (str " Packets per edit = ceil(bytes per edit / " (fmt-int payload)
+                 " B), for Dacite and for raw. Target: a single-value edit fits in one packet."))
+          " Edge fixtures excluded."))))
 
 ;; -----------------------------------------------------------------------------
 ;; Host facts, files
@@ -189,14 +231,16 @@
           "--only" (recur (assoc m :only (str/split (first more) #",")) (next more))
           "--out" (recur (assoc m :out (first more)) (next more))
           "--no-save" (recur (assoc m :save? false) more)
+          "--payload" (recur (assoc m :payload (parse-long (first more))) (next more))
           "--" (recur m more)
           ("storage" "wire" "all") (recur (assoc m :what (keyword a)) more)
           (throw (ex-info (str "unknown argument: " a) {:arg a})))))))
 
 (defn run-bench!
   "Run what `opts` asks for. Returns `{kind result}`, one entry per kind run (with `:saved`, the file, when saved)."
-  [{:keys [what scale only out save?]}]
-  (let [info (host-info)
+  [{:keys [what scale only out save? payload]}]
+  (let [payload (or payload perf/default-payload)
+        info (host-info)
         sha (sh-out "git" "rev-parse" "HEAD")
         dirty? (some? (seq (sh-out "git" "status" "--porcelain")))
         dir (or out (str (repo-root) "/bench-results"))
@@ -209,13 +253,15 @@
           (for [kind kinds
                 :let [t0 (perf/now-ms)
                       rows (if (= kind :storage) (perf/storage-rows scale only) (perf/wire-rows scale only))
+                      headline (perf/headline-rows kind rows payload)
                       result {:kind kind :timestamp (iso-now) :git-sha sha :git-dirty? dirty?
                               :host info :scale scale :only (vec only) :sizes (get perf/sizes scale)
-                              :took-ms (long (- (perf/now-ms) t0)) :rows rows}]]
+                              :took-ms (long (- (perf/now-ms) t0)) :rows rows :headline headline}]]
             (do
               (println (str "\n== " (name kind) " baseline (" (name (:host info)) ", " (:runtime info)
                             ", " (name scale) ", " (some-> sha (subs 0 7)) (when dirty? "+dirty") ") =="))
               (println (if (= kind :storage) (storage-table rows) (wire-table rows)))
+              (println (str "\n== " (name kind) " headline ==\n" (headline-table kind headline payload)))
               (println (str "(" (:took-ms result) " ms)"))
               [kind (if save?
                       (let [path (save! dir (name kind) result)]

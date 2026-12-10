@@ -29,8 +29,83 @@
 (deftest raw-is-below-bytes-except-on-edge-fixtures
   (run-check "raw-is-below-bytes-except-on-edge-fixtures"))
 
+(deftest raw-is-below-bytes-for-the-other-target-fixtures
+  (run-check "raw-is-below-bytes-for-the-other-target-fixtures"))
+
 (deftest string-vector-is-above-raw
   (run-check "string-vector-is-above-raw"))
+
+(deftest mixed-and-bool-vectors-stay-above-raw
+  (run-check "mixed-and-bool-vectors-stay-above-raw"))
+
+(deftest realistic-fixtures-are-portable
+  (run-check "realistic-fixtures-are-portable"))
+
+(deftest novelty-is-exactly-known
+  (run-check "novelty-is-exactly-known"))
+
+(deftest records-cold-read-over-the-wire
+  (run-check "records-cold-read-over-the-wire"))
+
+(deftest records-resync-over-the-wire
+  (run-check "records-resync-over-the-wire"))
+
+(deftest records-cold-read-of-the-change
+  (run-check "records-cold-read-of-the-change"))
+
+(deftest records-stream-operation-1
+  (run-check "records-stream-operation-1"))
+
+(deftest records-stream-operation-2
+  (run-check "records-stream-operation-2"))
+
+(deftest text-document-cold-read-over-the-wire
+  (run-check "text-document-cold-read-over-the-wire"))
+
+(deftest text-document-resync-over-the-wire
+  (run-check "text-document-resync-over-the-wire"))
+
+(deftest text-document-cold-read-of-the-change
+  (run-check "text-document-cold-read-of-the-change"))
+
+(deftest text-document-stream-operation-1
+  (run-check "text-document-stream-operation-1"))
+
+(deftest text-document-stream-operation-2
+  (run-check "text-document-stream-operation-2"))
+
+(deftest time-series-cold-read-over-the-wire
+  (run-check "time-series-cold-read-over-the-wire"))
+
+(deftest time-series-resync-over-the-wire
+  (run-check "time-series-resync-over-the-wire"))
+
+(deftest time-series-cold-read-of-the-change
+  (run-check "time-series-cold-read-of-the-change"))
+
+(deftest time-series-stream-operation-1
+  (run-check "time-series-stream-operation-1"))
+
+(deftest time-series-stream-operation-2
+  (run-check "time-series-stream-operation-2"))
+
+(deftest nested-config-cold-read-over-the-wire
+  (run-check "nested-config-cold-read-over-the-wire"))
+
+(deftest nested-config-resync-over-the-wire
+  (run-check "nested-config-resync-over-the-wire"))
+
+(deftest nested-config-cold-read-of-the-change
+  (run-check "nested-config-cold-read-of-the-change"))
+
+(deftest nested-config-stream-operation-1
+  (run-check "nested-config-stream-operation-1"))
+
+(deftest nested-config-stream-operation-2
+  (run-check "nested-config-stream-operation-2"))
+
+(deftest headline-is-cold-overhead-and-bytes-per-edit
+  (run-check "headline-is-cold-overhead-and-bytes-per-edit"))
 
 (deftest dedup-wins-on-the-edge-fixtures
   (run-check "dedup-wins-on-the-edge-fixtures"))
@@ -38,8 +113,17 @@
 (deftest storage-measures-every-fixture-on-every-backend
   (run-check "storage-measures-every-fixture-on-every-backend"))
 
-(deftest wire-resync-moves-less-than-a-cold-read
-  (run-check "wire-resync-moves-less-than-a-cold-read"))
+(deftest storage-on-the-file-store
+  (run-check "storage-on-the-file-store"))
+
+(deftest storage-edit-and-stream-in-memory
+  (run-check "storage-edit-and-stream-in-memory"))
+
+(deftest wire-resync-of-the-small-map
+  (run-check "wire-resync-of-the-small-map"))
+
+(deftest wire-resync-of-the-large-blob
+  (run-check "wire-resync-of-the-large-blob"))
 
 (deftest tables-are-aligned-and-the-run-is-saved
   (run-check "tables-are-aligned-and-the-run-is-saved"))

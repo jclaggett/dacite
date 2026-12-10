@@ -44,10 +44,19 @@
    dedup; `raw/raw-size`, `raw/novel-size`). Integers only, the same on every
    host. docs/design/perf-baseline.md has the exact definition.
 
+   Realistic fixtures (`realistic-fixtures`: records, a text document, a time
+   series, a nested config) are the targets. Their change is one scattered
+   edit (`dacite.bench.novelty`), and each has a `:stream` of single scattered
+   edits: storage adds `:edit` (what the changed value adds to a store holding
+   the value) to every memory row and `:stream` (each version stored in turn)
+   to theirs; wire adds `:stream` (a sync after every operation). The headline
+   of a run shows, per target fixture, its cold ovh% and its bytes per edit (`headline-rows`).
+
    Edge fixtures (`edge-fixtures`): `zero-blob` and `repeated-subvalues` repeat
    their data on purpose, which Dacite dedups and raw does not. They are sanity
    checks, excluded from targets; a negative overhead there is \"dedup won\"."
   (:require [clojure.string :as str]
+            [dacite.bench.novelty :as nov]
             [dacite.bench.raw :as raw]
             [dacite.peer.client :as client]
             [dacite.peer.link :as link]
@@ -77,12 +86,10 @@
         r (f)]
     [r (- (now-ms) t0)]))
 
-(defn rng
-  "A seeded generator: a function of no arguments returning the next number in
-   1..2^31-2 (Park-Miller; every product is exact in a double on nbb)."
-  [seed]
-  (let [s (atom (inc (mod seed 2147483646)))]
-    (fn [] (swap! s (fn [x] (mod (* x 16807) 2147483647))))))
+(def rng
+  "A seeded generator (`dacite.bench.novelty/rng`): a function of no arguments
+   returning the next number in 1..2^31-2 (Park-Miller; exact on nbb)."
+  nov/rng)
 
 (defn seeded-bytes
   "`n` bytes from seed `seed`, as host bytes."
@@ -115,8 +122,10 @@
 
 (def sizes
   "Fixture sizes per scale."
-  {:full {:map-keys 12 :depth 60 :vec-len 2000 :blob-len 65536 :items 600 :str-vec-len 500 :blob-vec-len 500}
-   :smoke {:map-keys 3 :depth 4 :vec-len 20 :blob-len 6000 :items 12 :str-vec-len 20 :blob-vec-len 20}})
+  {:full {:map-keys 12 :depth 60 :vec-len 2000 :blob-len 65536 :items 600 :str-vec-len 500 :blob-vec-len 500
+          :records 100 :lines 300 :series-len 2000 :services 24 :flags 8 :stream-ops 64}
+   :smoke {:map-keys 3 :depth 4 :vec-len 20 :blob-len 6000 :items 12 :str-vec-len 20 :blob-vec-len 20
+           :records 2 :lines 4 :series-len 12 :services 1 :flags 2 :stream-ops 2}})
 
 ;; Plain data
 
@@ -160,10 +169,120 @@
                    (range 5))]
     (vec (repeatedly n #(nth pool (mod (r) 5))))))
 
+;; Realistic plain data: seeded, lowercase ASCII text only (fresh novel strings
+;; use `~` and capitals), integers, and floats with a fraction (portable: no
+;; whole-number floats). Every seeded number is drawn in a `let`, in order.
+
+(def ^:private words
+  ["the" "a" "data" "value" "tree" "page" "hash" "store" "sync" "peer" "node" "leaf"
+   "map" "vector" "edit" "client" "server" "write" "read" "cold" "fast" "small"
+   "large" "and" "of" "to" "in" "is" "with" "for" "every" "new" "old" "root"
+   "chunk" "run" "key" "time" "change" "list"])
+
+(defn- sentence
+  "Seeded words joined by spaces, at least `lo` and under `hi` + a word of
+   characters."
+  [r lo hi]
+  (let [target (+ lo (mod (r) (- hi lo)))]
+    (loop [s (nth words (mod (r) (count words)))]
+      (if (>= (count s) target)
+        s
+        (recur (str s " " (nth words (mod (r) (count words)))))))))
+
+(defn- records
+  "`n` log records: a map of eight fields each (two integers, a float with a
+   fraction, a bool, a level and a service from small sets, a message, a
+   status)."
+  [n]
+  (let [r (rng 11)
+        levels ["info" "info" "info" "warn" "error" "debug"]
+        services ["billing-api" "auth-service" "search-api" "frontend" "mailer" "scheduler"]
+        statuses [200 200 200 201 204 304 400 404 500]]
+    (mapv (fn [i]
+            (let [ts (+ 1733700000000 (* i 1000) (mod (r) 1000))
+                  level (nth levels (mod (r) 6))
+                  service (nth services (mod (r) 6))
+                  msg (sentence r 20 60)
+                  latency (/ (+ 0.5 (mod (r) 40000)) 8)
+                  status (nth statuses (mod (r) 9))
+                  ok (odd? (r))]
+              {"id" (+ 100000 i) "ts" ts "level" level "service" service "msg" msg
+               "latency_ms" latency "status" status "ok" ok}))
+          (range n))))
+
+(defn- text-document
+  "A text document as a vector of `n` lines of 30 to 80 characters; every
+   eighth line is empty (a paragraph break)."
+  [n]
+  (let [r (rng 12)]
+    (mapv (fn [i] (if (zero? (mod (inc i) 8)) "" (sentence r 30 80))) (range n))))
+
+(defn- time-series
+  "A metric's samples: names, a start and a step, and `n` floats (a seeded
+   random walk, each with a fraction) in one vector."
+  [n]
+  (let [r (rng 13)
+        values (loop [i 0 m 20000 out []]
+                 (if (= i n)
+                   out
+                   (let [m (max 0 (min 64000 (+ m (- (mod (r) 801) 400))))]
+                     (recur (inc i) m (conj out (/ (+ m 0.5) 256))))))]
+    {"metric" "cpu.load.avg" "host" "web-07.example.net" "unit" "percent"
+     "start" 1733700000 "step" 60 "values" values}))
+
+(defn- service-config
+  "The config of service `i`: nested maps, a vector of ports, a vector of tags."
+  [r i]
+  (let [nm (str (nth ["api" "worker" "cache" "queue" "web" "auth"] (mod i 6)) "-" i)
+        replicas (inc (mod (r) 8))
+        cpu (/ (+ (mod (r) 16) 0.5) 4)
+        memory (* 128 (inc (mod (r) 32)))
+        image (str "registry.example.com/" nm ":1." (mod (r) 20) "." (mod (r) 10))
+        tags ["prod" "canary" "batch" "public" "internal" "gpu"]
+        t1 (nth tags (mod (r) 6))
+        t2 (nth tags (mod (r) 6))
+        log-level (nth ["info" "debug" "warning"] (mod (r) 3))
+        db (str "postgres://db-" (mod (r) 4) ".internal:5432/" nm)
+        enabled (odd? (r))
+        port (+ 8000 i)]
+    [nm {"image" image "replicas" replicas "cpu" cpu "memory_mb" memory
+         "ports" [port (+ port 1000)] "tags" [t1 t2] "enabled" enabled
+         "env" {"log_level" log-level "region" "us-east-1" "database_url" db}
+         "healthcheck" {"path" "/healthz" "interval_s" 10 "retries" 3}}]))
+
+(defn- nested-config
+  "An application config: server and logging sections, `flags` feature
+   flags, and `n` services (`service-config`)."
+  [n flags]
+  (let [r (rng 14)
+        features (into {} (map (fn [i] [(str "feature-" i) (odd? (r))])) (range flags))
+        services (into {} (map (fn [i] (service-config r i))) (range n))]
+    {"version" 3
+     "server" {"host" "0.0.0.0" "port" 8443 "workers" 16 "timeout_s" 30.5
+               "tls" {"enabled" true "cert" "/etc/ssl/certs/server.pem" "key" "/etc/ssl/private/server.key"}}
+     "logging" {"level" "info" "format" "json" "sinks" ["stdout" "file:/var/log/app.log"]}
+     "features" features
+     "services" services}))
+
+(defn- one-edit
+  "The fixture's changed value: one scattered leaf replaced by a fresh one
+   (`nov/derive-novel`, k = 1)."
+  [plain seed]
+  (:plain' (nov/derive-novel plain {:seed seed :k 1 :locality :scattered})))
+
+(defn- realistic
+  "A realistic fixture: plain data from `plain`, changed by one scattered
+   edit, and a stream of `ops` single scattered edits (`nov/op-stream`)."
+  [nm seed plain ops]
+  {:name nm :seed seed :plain plain
+   :plain-changed (fn [] (one-edit (plain) seed))
+   :stream (fn [] (nov/op-stream (plain) {:seed (inc seed) :n-ops ops}))})
+
 (defn fixtures
   "The fixtures for `scale` (`:full` or `:smoke`), in a fixed order."
   [scale]
-  (let [{:keys [map-keys depth vec-len blob-len items str-vec-len blob-vec-len]} (get sizes scale)]
+  (let [{:keys [map-keys depth vec-len blob-len items str-vec-len blob-vec-len
+                lines series-len flags stream-ops] n-records :records n-services :services} (get sizes scale)]
     [{:name "small-map"
       :plain (fn [] (small-map map-keys))
       :plain-changed (fn [] (assoc (small-map map-keys) "key-1" "changed"))}
@@ -187,7 +306,17 @@
       :plain-changed (fn [] (assoc (blob-vector blob-vec-len) (quot blob-vec-len 2) (seeded-bytes 3 999999)))}
      {:name "repeated-subvalues"
       :plain (fn [] (repeated-vector items))
-      :plain-changed (fn [] (conj (repeated-vector items) {"kind" "new"}))}]))
+      :plain-changed (fn [] (conj (repeated-vector items) {"kind" "new"}))}
+     (realistic "records" 21 (fn [] (records n-records)) stream-ops)
+     (realistic "text-document" 22 (fn [] (text-document lines)) stream-ops)
+     (realistic "time-series" 23 (fn [] (time-series series-len)) stream-ops)
+     (realistic "nested-config" 24 (fn [] (nested-config n-services flags)) stream-ops)]))
+
+(def realistic-fixtures
+  "Fixtures of realistic data (records, a text document, a time series, a
+   nested config): the targets. Their headline is their cold ovh% and
+   their bytes per edit (`headline-rows`)."
+  #{"records" "text-document" "time-series" "nested-config"})
 
 (defn- bytes-value? [x]
   #?(:clj (bytes? x) :cljs (instance? js/Uint8Array x)))
@@ -244,6 +373,11 @@
   "Whether the fixture named `fixture` is an edge fixture."
   [fixture]
   (contains? edge-fixtures fixture))
+
+(defn realistic?
+  "Whether the fixture named `fixture` is a realistic one (`realistic-fixtures`)."
+  [fixture]
+  (contains? realistic-fixtures fixture))
 
 (defn select-fixtures
   "The fixtures of `scale` whose name contains one of the strings in `only`
@@ -314,6 +448,72 @@
                :close (fn [st] (nbb-lmdb/lmdb-close st))
                :disk-bytes (fn [d] (dir-bytes d mdb?))}])))
 
+;; Novelty: what a change adds
+
+(defn measured
+  "Measure `m` (with `:bytes`) against `raw` bytes: `:raw-bytes`, `:excess`
+   and `:ovh-bp` added."
+  [m raw]
+  (assoc m :raw-bytes raw :excess (raw/excess (:bytes m) raw) :ovh-bp (raw/ovh-bp (:bytes m) raw)))
+
+(defn- stream-totals
+  "The sums of the per-operation measures `steps` (each with `:raw-bytes`),
+   measured: `:ops`, every summed counter, `:bytes-per-op` (rounded half up)
+   and `:max-op-bytes`."
+  [steps sum-keys]
+  (let [n (count steps)
+        sums (into {} (map (fn [k] [k (reduce + 0 (keep k steps))])) (cons :raw-bytes sum-keys))]
+    (-> (measured (dissoc sums :raw-bytes) (:raw-bytes sums))
+        (assoc :ops n
+               :bytes-per-op (when (pos? n) (quot (+ (* 2 (:bytes sums)) n) (* 2 n)))
+               :max-op-bytes (reduce max 0 (map :bytes steps))
+               :max-raw-op-bytes (reduce max 0 (map :raw-bytes steps))))))
+
+(defn- next-version
+  "The Dacite value after operation `op` (`nov/op-stream`) of value `x` in
+   store `st`: the edit applied with `v/assoc-in`, as an application would
+   make it (the same hash as building the plain version from scratch: Dacite
+   values are canonical; a check asserts it)."
+  [st x {:keys [plain slot]}]
+  (if (empty? slot)
+    (->value st plain)
+    (v/assoc-in x slot (get-in plain slot))))
+
+(defn- add-version
+  "Value `x` in memory store `st`, where the entries `seen` are already held:
+   `[{:bytes :entries} seen']`, the entries reachable from `x` that are new
+   (and their wire-v1 bytes), and `seen` with them."
+  [st seen x]
+  (let [root (v/hash x)
+        new (vec (remove seen (gc/mark-reachable st root)))]
+    [{:entries (count new)
+      :bytes (reduce + 0 (map (fn [hex] (bytes/wire-bytes (store/await (store/s-get st (store/hex->hash hex))))) new))}
+     (into seen new)]))
+
+(defn storage-novelty
+  "What a change adds to a store that holds the fixture's value (wire-v1
+   bytes; the same on every backend, so measured in memory): `:edit`, the
+   changed value (`:plain-changed`) against what is novel in it, and for a
+   realistic fixture `:stream`, every version of its operation stream stored
+   in turn (sync every operation), summed."
+  [fx]
+  (let [st (store/mem-store)
+        plain ((:plain fx))
+        plain' ((:plain-changed fx))
+        x (->value st plain)
+        [_ seen] (add-version st #{} x)
+        [edit _] (add-version st seen (->value st plain'))]
+    (cond-> {:edit (measured edit (raw/novel-size plain plain'))}
+      (:stream fx)
+      (assoc :stream
+             (stream-totals (loop [ops ((:stream fx)) x x seen seen out []]
+                              (if-let [op (first ops)]
+                                (let [x' (next-version st x op)
+                                      [m seen'] (add-version st seen x')]
+                                  (recur (next ops) x' seen' (conj out (assoc m :raw-bytes (:raw-novel op)))))
+                                out))
+                            [:bytes :entries])))))
+
 (defn- storage-row
   "One storage measure: fixture `fx` on backend `be`, scratch dir `dir`."
   [fx be dir]
@@ -345,19 +545,32 @@
          :read-ok? (= n (count entries))})
       (finally ((:close be) st)))))
 
+(defn- with-novelty
+  "Row `row` of fixture `fx`, with `storage-novelty` on the memory backend."
+  [fx row]
+  (if (and (= "mem" (:backend row)) (not (:skipped row)))
+    (merge row (storage-novelty fx))
+    row))
+
 (defn storage-rows
   "Storage rows for the fixtures of `scale` (those matching `only`, see
-   `select-fixtures`) on every backend this host can run. A backend that fails
-   to open gives `{:skipped reason}` rows."
+   `select-fixtures`) on every backend this host can run, or only on the
+   backends named in `backend-names`. Unless `novelty?` is false, the memory
+   rows also carry the edit and stream measures (`storage-novelty`). A backend that fails to open gives
+   `{:skipped reason}` rows."
   ([scale] (storage-rows scale nil))
-  ([scale only]
+  ([scale only] (storage-rows scale only nil))
+  ([scale only backend-names] (storage-rows scale only backend-names true))
+  ([scale only backend-names novelty?]
    (let [base (tmp-dir "dacite-bench-")
-         bes (backends)]
+         bes (if backend-names
+               (filterv #(contains? (set backend-names) (:name %)) (backends))
+               (backends))]
      (try
        (vec (for [be bes
                   fx (select-fixtures scale only)
                   :let [dir (str base "/" (:name be) "-" (:name fx))]
-                  :let [row (try (storage-row fx be dir)
+                  :let [row (try (cond-> (storage-row fx be dir) novelty? (->> (with-novelty fx)))
                                  (catch #?(:clj Throwable :cljs :default) e
                                    {:fixture (:name fx) :backend (:name be)
                                     :skipped (str (or (ex-message e) e))}))]]
@@ -441,13 +654,29 @@
   []
   (:bytes (cold-read [0])))
 
+(defn- wire-stream
+  "Sync every operation of the fixture's stream: a client that holds value
+   `x` (read cold first, not counted) asks for each version in turn. The sums
+   (`stream-totals`), against the raw of what each operation made novel, and
+   `:done?` when every transfer finished."
+  [src fx x]
+  (let [net (peer-net src (store/mem-store))]
+    (transfer! net (v/hash x))
+    (loop [ops ((:stream fx)) x x out []]
+      (if-let [op (first ops)]
+        (let [x' (next-version src x op)]
+          (recur (next ops) x' (conj out (assoc (transfer! net (v/hash x')) :raw-bytes (:raw-novel op)))))
+        (assoc (stream-totals out [:msgs :bytes :resp-msgs :resp-bytes :entries :stored-bytes :ms])
+               :done? (every? :done? out))))))
+
 (defn wire-row
   "The wire measures of fixture `fx` (`h`: the run's handshake floor)."
   [fx h]
   (let [src (store/mem-store)
         plain ((:plain fx))
         plain' ((:plain-changed fx))
-        x (v/hash (->value src plain))
+        xv (->value src plain)
+        x (v/hash xv)
         x' (v/hash (->value src plain'))
         raw (raw/raw-size plain)
         raw' (raw/raw-size plain')
@@ -461,15 +690,107 @@
         cold (phase (transfer! net x) raw)
         resync (phase (transfer! net x') raw-novel)
         p0 (transfer! net x')
-        cold-changed (phase (transfer! (peer-net src (store/mem-store)) x') raw')]
+        cold-changed (phase (transfer! (peer-net src (store/mem-store)) x') raw')
+        stream (when (:stream fx) (wire-stream src fx xv))]
     {:fixture (:name fx)
      :entries entries :entries-changed entries'
      :raw-bytes raw :raw-bytes-changed raw' :raw-bytes-novel raw-novel
      :h h :p0-bytes (:bytes p0)
      :cold cold :resync resync :cold-changed cold-changed
+     :stream stream
      :saved-bp (when (pos? (:bytes cold-changed))
                  (- 10000 (quot (+ (* 20000 (:bytes resync)) (:bytes cold-changed))
                                 (* 2 (:bytes cold-changed)))))}))
+
+(defn- copy-entries!
+  "Copy every entry reachable from `root` in memory store `src` into memory
+   store `dst` (a client that holds the value without a transfer)."
+  [src dst root]
+  (doseq [hex (gc/mark-reachable src root)]
+    (store/await (store/s-put dst (store/hex->hash hex) (store/await (store/s-get src (store/hex->hash hex)))))))
+
+(defn wire-cold-row
+  "The cold read of realistic fixture `nm` (smoke) over the wire, as
+   `{:fixture :cold}`: the `:cold` of `wire-row`."
+  [nm]
+  (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
+        src (store/mem-store)
+        plain ((:plain fx))
+        x (v/hash (->value src plain))
+        net (peer-net src (store/mem-store))
+        m (transfer! net x)
+        raw (raw/raw-size plain)]
+    {:fixture nm
+     :entries (count (gc/mark-reachable src x))
+     :raw-bytes raw
+     :cold (assoc m :raw-bytes raw :excess (raw/excess (:bytes m) raw) :ovh-bp (raw/ovh-bp (:bytes m) raw))}))
+
+(defn wire-resync-preload-row
+  "The re-sync of realistic fixture `nm` (smoke), from a client whose store
+   already holds the value (its entries are copied in, and asking for the held
+   root costs nothing, as the p = 0 request of `wire-row` checks): `{:fixture
+   :resync :p0-bytes}`. For the realistic fixtures this equals the `:resync` of
+   `wire-row`, which reads the value cold first (not for the blob fixtures,
+   where dedup across the two transfers differs)."
+  [nm]
+  (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
+        src (store/mem-store)
+        plain ((:plain fx))
+        plain' ((:plain-changed fx))
+        x (v/hash (->value src plain))
+        x' (v/hash (->value src plain'))
+        dst (store/mem-store)
+        _ (copy-entries! src dst x)
+        net (peer-net src dst)
+        p0 (transfer! net x)
+        m (transfer! net x')
+        raw-novel (raw/novel-size plain plain')]
+    {:fixture nm
+     :entries-changed (count (gc/mark-reachable src x'))
+     :raw-bytes-changed (raw/raw-size plain')
+     :raw-bytes-novel raw-novel
+     :p0-bytes (:bytes p0)
+     :resync (assoc m :raw-bytes raw-novel :excess (raw/excess (:bytes m) raw-novel)
+                    :ovh-bp (raw/ovh-bp (:bytes m) raw-novel))}))
+
+(defn wire-cold-changed-row
+  "A cold read of the changed value of realistic fixture `nm` (smoke) into an
+   empty client, as `{:fixture :cold-changed}`: the `:cold-changed` of `wire-row`."
+  [nm]
+  (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
+        src (store/mem-store)
+        plain' ((:plain-changed fx))
+        x' (v/hash (->value src plain'))
+        m (transfer! (peer-net src (store/mem-store)) x')
+        raw' (raw/raw-size plain')]
+    {:fixture nm
+     :cold-changed (assoc m :raw-bytes raw' :excess (raw/excess (:bytes m) raw')
+                          :ovh-bp (raw/ovh-bp (:bytes m) raw'))}))
+
+(defn wire-stream-op
+  "Operation `i` (from 0) of the stream of realistic fixture `nm` (smoke) over
+   the wire: a client whose store holds the version before the operation (its
+   entries are copied in) syncs to the version after it. The stream of
+   `wire-row` is the sum of these operations (`stream-totals`)."
+  [nm i]
+  (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
+        src (store/mem-store)
+        ops ((:stream fx))
+        before (if (zero? i) (->value src ((:plain fx))) (->value src (:plain (nth ops (dec i)))))
+        op (nth ops i)
+        after (next-version src before op)
+        dst (store/mem-store)
+        _ (copy-entries! src dst (v/hash before))
+        net (peer-net src dst)
+        _ (transfer! net (v/hash before))]
+    (assoc (transfer! net (v/hash after)) :raw-bytes (:raw-novel op))))
+
+(defn stream-sum
+  "The stream measure (`:stream` of `wire-row`) from its per-operation
+   measures `steps` (`wire-stream-op`)."
+  [steps]
+  (assoc (stream-totals steps [:msgs :bytes :resp-msgs :resp-bytes :entries :stored-bytes :ms])
+         :done? (every? :done? steps)))
 
 (defn wire-rows
   "Wire rows for the fixtures of `scale` (those matching `only`). Every row
@@ -488,14 +809,84 @@
   (mapv (fn [r]
           (let [drop-t #(dissoc % :ms :build-ms :write-ms :read-ms :disk-bytes :disk-ovh-bp)]
             (reduce (fn [m k] (if (map? (get m k)) (update m k drop-t) m))
-                    (drop-t r) [:cold :resync :cold-changed])))
+                    (drop-t r) [:cold :resync :cold-changed :edit :stream])))
         (remove #(= "lmdb" (:backend %)) rows)))
+
+(def default-payload
+  "Default packet payload in bytes (WebRTC data channels)."
+  1200)
+
+(defn packets
+  "Packets needed for `bytes` at `payload` bytes per packet: ceil(bytes / payload)."
+  [bytes payload]
+  (quot (+ bytes (dec payload)) payload))
+
+(defn- edit-measures
+  "The per-edit measures of fixture `fixture` in `rows` (`kind`): for each of
+   the edit (storage), re-sync (wire) and stream rows, `{:bytes :raw-bytes
+   :ops}`, where a single edit or re-sync is one operation and a stream has
+   its `:ops`."
+  [kind rows fixture]
+  (let [ks (if (= kind :storage) [:edit :stream] [:resync :stream])]
+    (vec (for [row rows
+               :when (and (= fixture (:fixture row))
+                          (or (= kind :wire) (and (= "mem" (:backend row)) (not (:skipped row)))))
+               k ks
+               :let [m (get row k)]
+               :when m]
+           {:bytes (:bytes m) :raw-bytes (:raw-bytes m) :ops (or (:ops m) 1)
+            :max-bytes (or (:max-op-bytes m) (:bytes m))
+            :max-raw-bytes (or (:max-raw-op-bytes m) (:raw-bytes m))}))))
+
+(defn- cold-measure
+  "The cold measure of fixture `fixture`: storage, its memory row; wire, `:cold`."
+  [kind rows fixture]
+  (let [row (first (filter #(and (= fixture (:fixture %))
+                                (or (= kind :wire) (and (= "mem" (:backend %)) (not (:skipped %)))))
+                           rows))]
+    (if (= kind :storage) row (:cold row))))
+
+(defn- round-div [a b] (quot (+ (* 2 a) b) (* 2 b)))
+
+(defn headline-rows
+  "The headline (Jonathan's P2-1 decision): for each fixture of `rows`
+   (storage or wire, `kind`) that is not an edge fixture, in order:
+   `:cold-ovh-bp`, the overhead of its cold send; `:bytes-per-edit` and
+   `:max-bytes-per-edit`, the mean (total bytes / total edits, rounded half up)
+   and the largest bytes per edit across its edit (storage) or re-sync (wire)
+   and its stream. Wire rows also carry packets per edit at `payload` bytes
+   per packet (`packets`): `:packets-per-edit` and `:max-packets-per-edit` for
+   Dacite, `:raw-packets-per-edit` and `:raw-max-packets-per-edit` for raw
+   (`:raw-bytes-per-edit`, `:raw-max-bytes-per-edit`)."
+  ([kind rows] (headline-rows kind rows default-payload))
+  ([kind rows payload]
+   (vec (for [fixture (distinct (map :fixture rows))
+              :when (not (edge? fixture))
+              :let [cold (cold-measure kind rows fixture)
+                    edits (edit-measures kind rows fixture)
+                    ops (reduce + 0 (map :ops edits))
+                    mean (fn [k] (when (pos? ops) (round-div (reduce + 0 (map k edits)) ops)))
+                    mx (fn [k] (when (seq edits) (apply max (map k edits))))]
+              :when (or cold (seq edits))]
+          (cond-> {:fixture fixture
+                   :cold-ovh-bp (:ovh-bp cold)
+                   :bytes-per-edit (mean :bytes)
+                   :max-bytes-per-edit (mx :max-bytes)}
+            (= kind :wire)
+            (assoc :payload payload
+                   :raw-bytes-per-edit (mean :raw-bytes)
+                   :raw-max-bytes-per-edit (mx :max-raw-bytes)
+                   :packets-per-edit (some-> (mean :bytes) (packets payload))
+                   :max-packets-per-edit (some-> (mx :max-bytes) (packets payload))
+                   :raw-packets-per-edit (some-> (mean :raw-bytes) (packets payload))
+                   :raw-max-packets-per-edit (some-> (mx :max-raw-bytes) (packets payload))))))))
 
 (defn parity-rows
   "The smoke rows the parity check pins (`dacite.bench.perf-golden`):
-   storage on every backend but LMDB, and the wire rows of the small map and
-   the blob. To refresh after a deliberate change: print this on the JVM, paste
+   storage on every backend but LMDB, the wire rows of the small map and the
+   blob, and the wire rows of the realistic fixtures. To refresh after a deliberate change: print this on the JVM, paste
    it into perf_golden.cljc, and run the check on nbb too."
   []
   {:storage (comparable (storage-rows :smoke))
-   :wire (comparable (wire-rows :smoke ["small-map" "large-blob"]))})
+   :wire (comparable (wire-rows :smoke ["small-map" "large-blob"]))
+   :wire-realistic (comparable (wire-rows :smoke (vec realistic-fixtures)))})
