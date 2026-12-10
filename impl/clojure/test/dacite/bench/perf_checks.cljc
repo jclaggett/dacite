@@ -535,26 +535,28 @@
 
 (def ^:private smoke-headline-pinned
   "The smoke wire headline of the realistic fixtures, as the values of
-   `headline-ks`, at the default payload (1,200 B) and at 300 B."
+   `headline-ks`, at the default payload (1,200 B) and at 150 B (small
+   enough that every realistic fixture's data message spans several packets:
+   review #96 P3-4)."
   {["records" 1200] [8287 651 651 30 3 10 1 10 1 10 1]
-   ["records" 300] [8287 651 651 40 4 20 2 10 1 10 1]
+   ["records" 150] [8287 651 651 60 6 30 3 10 1 10 1]
    ["text-document" 1200] [9791 568 568 30 3 10 1 10 1 10 1]
-   ["text-document" 300] [9791 568 568 40 4 20 2 10 1 10 1]
+   ["text-document" 150] [9791 568 568 60 6 30 3 10 1 10 1]
    ["time-series" 1200] [12381 517 517 30 3 10 1 10 1 10 1]
-   ["time-series" 300] [12381 517 517 30 3 10 1 10 1 10 1]
+   ["time-series" 150] [12381 517 517 50 5 20 2 10 1 10 1]
    ["nested-config" 1200] [4364 1106 1106 30 3 10 1 10 1 10 1]
-   ["nested-config" 300] [4364 1106 1106 50 5 30 3 10 1 10 1]})
+   ["nested-config" 150] [4364 1106 1106 90 9 60 6 10 1 10 1]})
 
 (defn- smoke-wire-headline
   "Run the real wire headline path (`perf/headline-rows` on measured wire rows)
    at smoke scale for realistic fixture `nm`, on the parts `parts` of its row
-   (`perf/wire-headline-smoke-row`), at the default payload and at 300 B, and
+   (`perf/wire-headline-smoke-row`), at the default payload and at 150 B, and
    compare with `smoke-headline-pinned`. A nil cold overhead (the stream-only
    part) is not compared."
   ([nm parts] (smoke-wire-headline nm parts nil))
   ([nm parts stream-ops]
   (let [row (perf/wire-headline-smoke-row nm parts stream-ops)]
-    (doseq [payload [perf/default-payload 300]
+    (doseq [payload [perf/default-payload 150]
             :let [h (first (perf/headline-rows :wire [row] payload))
                   want (get smoke-headline-pinned [nm payload])
                   ks (if (:cold row) headline-ks (rest headline-ks))]]
