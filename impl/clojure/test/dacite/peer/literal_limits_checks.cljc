@@ -411,9 +411,11 @@
                still be 6 times the limit of 100)
    :one-byte-run  elements per case in
                `alternating-one-byte-kinds-stay-in-a-minimum-frame` (JVM 3000,
-               about 1.8 s a case on nbb). At 1000 the min-frame stream
-               is node items and literals, as on the JVM; at 800 or fewer the
-               whole value is one literal, which nbb takes longer to build"
+               about 1.8 s a case on nbb, 2.2 s since the literal gate is one
+               frame payload). At 1000 every case is now one literal (it was
+               node items and literals in five of six; the JVM's 3000 are still
+               several items); at 800 or fewer it is one literal as well, which
+               nbb takes longer to build"
   {:inner-map [30 40]
    :leaf-strings 500
    :blob-run 100
@@ -437,6 +439,20 @@
     :bool (v/bool st (even? (quot i 2)))
     :null (v/null st)
     :neg (v/i64 st (- (inc i)))))
+
+(defn- four-char
+  "\"s000\" .. \"s999\": a 4-character string for `i`."
+  [i]
+  (let [s (str i)] (str "s" (subs "000" (count s)) s)))
+
+(defn vec-of-singletons
+  "A vector of `n` one-element vectors of a 4-character string (`[[s000] [s001] ...]`),
+   interned in `st`. Each inner vector is a group of one value: the bound
+   charges it a 6-byte run header, the literal 1 byte."
+  [st n]
+  (apply v/vector st (map #(v/vector st (v/string st (four-char %))) (range n))))
+
+(defn- vec-of-singletons-hash [st n] (v/hash (vec-of-singletons st n)))
 
 (defn build
   "Build the shape [kind x] in `st` and return its hash. The checks here
@@ -465,7 +481,12 @@
     :nested (v/hash (apply v/vector st
                            (map (fn [i] (apply v/vector st (map #(v/i64 st %) (range (mod i 9)))))
                                 (range x))))
-    :astral (v/hash (v/string st (apply str (map #(if (even? %) "\uD83D\uDE00" "x") (range x)))))))
+    :astral (v/hash (v/string st (apply str (map #(if (even? %) "\uD83D\uDE00" "x") (range x)))))
+    ;; a vector of `x` one-element vectors of a string (a lone value per group:
+    ;; the bound's worst case) and of `x` equal i64 or equal pairs (repeats)
+    :singletons (vec-of-singletons-hash st x)
+    :sevens (v/hash (apply v/vector st (repeat x (v/i64 st 7))))
+    :pairs (v/hash (apply v/vector st (repeat x (v/vector st (v/vector st (v/string st "b") (v/string st "b"))))))))
 
 (defn reachable-hashes
   "Every node under `h` (a node once), breadth first."
@@ -573,17 +594,29 @@
           (is (some? (store/await (store/s-get (:store rx) root))) "and the receiver verifies the value"))))))
 
 (defn a-node-whose-stored-size-is-over-the-cap-is-not-walked-for-a-bound
+  ;; The stored size is compared with the build gate, not the cap: the bound is
+  ;; loose and the stored size counts no repeats, so a value with a stored size
+  ;; over the cap can have a literal under it (600 repeated i64: 4,800 and 56
+  ;; bytes). So such a vector is walked and built under a 4,000 cap. A string or
+  ;; a blob has an exact bound, so the cap is its gate: a 4,500 B string is not
+  ;; walked either. (A node over a frame payload is skipped without a walk:
+  ;; `a-string-over-the-cap-is-not-built-to-learn-it`.)
   [env]
   (let [st (store/mem-store)
-        big (v/hash (v/string st (text 6000 7)))
-        small (v/hash (v/string st (text 600 7)))
+        big (v/hash (v/string st (apply str (repeat 4500 \a))))
+        sevens (v/hash (apply v/vector st (repeat 600 (v/i64 st 7))))
+        small (v/hash (v/string st (apply str (repeat 600 \a))))
         entry #(store/await (store/s-get st %))
         walked (atom 0)
-        real pack/literal-bound]
+        real pack/literal-bound
+        encode #(pack/encode-item st % (entry %) {:max-literal 4000 :cache (atom {})})]
     (with-redefs [pack/literal-bound (fn [& args] (swap! walked inc) (apply real args))]
-      (is (= :node (:encoding (pack/encode-item st big (entry big) {:max-literal 4000 :cache (atom {})}))))
-      (is (zero? @walked) "the stored size-bytes is over the cap: no walk")
-      (is (= :literal (:encoding (pack/encode-item st small (entry small) {:max-literal 4000 :cache (atom {})}))))
+      (is (= :node (:encoding (encode big))))
+      (is (zero? @walked) "a string: its stored size is exact and over the cap: no walk")
+      (is (= :literal (:encoding (encode sevens))))
+      (is (= 1 @walked) "stored size 4,800 is over the cap but within a frame: walked, and the 56 B literal is built")
+      (reset! walked 0)
+      (is (= :literal (:encoding (encode small))))
       (is (= 1 @walked) "under the cap the bound is walked")
       (testing "no cap: the size cue and the budget decide, no bound"
         (reset! walked 0)
@@ -686,7 +719,13 @@
 ;; 4.5 s on nbb: six cases, each a 1000-element vector (about 0.5 s to build,
 ;; #63) and a min-frame stream. Fewer elements make the stream one literal,
 ;; which is slower and no longer the JVM's shape (`nbb-cases`). CI took
-;; 6.2 s, so its nbb ceiling in `slow-ms` is 12 s (about 2x CI).
+;; 6.2 s, so its nbb ceiling in `slow-ms` was 12 s (about 2x CI). Since the
+;; literal gate is one frame payload (the nested-literal fix) all six cases are
+;; one literal on nbb (2.0 to 3.8 KB, under the 4,096 B cap; five of them were
+;; 5 items and 2.5 to 3.5 KB), built once, which costs more than the node items
+;; did: 9.3 s to 13 s on the box (1.4x), so the ceiling is 16 s. The JVM's 3000
+;; elements are still several items. It is the cost of the property, not a
+;; regression of the stream: the bytes sent are fewer.
 (defn alternating-one-byte-kinds-stay-in-a-minimum-frame
   ;; The review's cases: 6 000 elements of two kinds, one at a time. A node
   ;; item was 8 261 bytes for u8/char, over the minimum frame's cap of 8 149.
@@ -703,12 +742,172 @@
                                st h {:max-frame-bytes frame/min-max-frame})))
           label))))
 
+;; ---------------------------------------------------------------------------
+;; A value whose literal fits the cap is sent as a literal, at any depth
+;; ---------------------------------------------------------------------------
+
+(defn real-literal-item-bytes
+  "Wire bytes of the single literal item for `h` with no cap, or nil when it has none."
+  [st h]
+  (let [it (pack/encode-item st h (store/await (store/s-get st h)) {:max-literal 1000000})]
+    (when (= :literal (:encoding it))
+      (bin/byte-len (bin/encode-item {:enc :literal :hash h
+                                      :literal {:type (:type it) :body (:body it)}})))))
+
+(defn- sent
+  "What `items/encode-value` sends for `h` cold (nothing held) under the literal
+   cap `cap` (wire bytes of one item): {:items n :bytes total :encs [..]
+   :verified? the receiver verifies and holds h}."
+  [st h cap]
+  (let [{:keys [items encs]} (items/encode-value st h {:max-literal-bytes cap})
+        rx (items/finish! (items/accept-items! nil (bin/decode-item-stream
+                                                    (frame/concat-bytes items))))]
+    {:items (count items) :bytes (reduce + (map bin/byte-len items)) :encs encs
+     :verified? (some? (store/await (store/s-get (:store rx) h)))}))
+
+(defn boundary-pins
+  "`[[s000] [s001] ...]` x n for each row [n lit-bytes split] at the cap `cap`:
+   the real literal item is `lit-bytes`; when it fits the cap the value is sent
+   as that one literal item (even where the bound, 18 B per inner vector against
+   a real 13, is over the cap), else as `split` = [items bytes]."
+  [cap rows]
+  (let [st (store/mem-store)]
+    (doseq [[n lit-bytes split] rows
+            :let [h (v/hash (vec-of-singletons st n))
+                  {:keys [items bytes encs verified?]} (sent st h cap)
+                  bnd (bound/literal-item-bound st h (atom {}))]]
+      (testing (str n " x [str4] at cap " cap)
+        (is (= lit-bytes (real-literal-item-bytes st h)) "the real literal item")
+        (is verified? "the receiver verifies and holds the root")
+        (if (<= lit-bytes cap)
+          (do (is (= [:literal] encs) "one literal item")
+              (is (= [1 lit-bytes] [items bytes])))
+          (do (is (some #{:node} encs) "over the cap: nodes")
+              (is (= split [items bytes]) "and the literals of the pages under them")))
+        (is (= [(+ 48 (* 18 n)) (+ 48 (* 13 n))] [bnd lit-bytes])
+            "the bound is 18 B per inner vector, the literal 13")))))
+
+(defn a-cold-value-whose-literal-fits-the-cap-is-one-literal-item
+  ;; At a 300 B cap, so that nbb builds only 15 to 20 inner vectors (the 4,096 B
+  ;; pins, N = 224 .. 312, are JVM deftests of the same `boundary-pins`).
+  ;; N = 15 .. 19: the literal fits (243 B at 15, 295 at 19) and the bound
+  ;; (318 and 390) does not: the old gate sent nodes. N = 20: 308 B, split.
+  [env]
+  (boundary-pins 300 [[15 243] [19 295] [20 308 [25 2444]]]))
+
+(defn repeats
+  "A repeated value is one literal whatever its bound, at the cap `cap`:
+   [[b b]] x `pairs` and `sevens` repeated i64. The bound counts every repeat
+   (15,048 for the 500 pairs: 30 B each), the literal does not (68 B); the
+   stored size of `sevens` i64 is 8 B each and is compared with the build gate,
+   not the cap. A bound over one frame payload is still not built."
+  [cap pairs sevens]
+  (let [st (store/mem-store)
+        pair (v/vector st (v/vector st (v/string st "b") (v/string st "b")))
+        pairs-h (v/hash (apply v/vector st (repeat pairs pair)))
+        sevens-h (v/hash (apply v/vector st (repeat sevens (v/i64 st 7))))]
+    (doseq [[label h lit-bytes] [[(str "[[b b]] x " pairs) pairs-h 68] [(str sevens " x 7") sevens-h 56]]]
+      (testing label
+        (is (= lit-bytes (real-literal-item-bytes st h)))
+        (is (< cap (bound/literal-item-bound st h (atom {}))) "the bound is over the cap")
+        (is (= [:literal] (:encs (sent st h cap))))
+        (is (= lit-bytes (:bytes (sent st h cap))))))))
+
+(defn a-repeated-value-is-one-literal-whatever-its-bound
+  ;; Cap 300: 20 pairs (bound 648) and 50 repeated i64 (bound 448, stored size
+  ;; 400). The 4,096 B cap with 500 and 1,000 is the JVM deftest.
+  [env]
+  (repeats 300 20 50))
+
+(defn a-repeated-value-over-a-frame-bound-is-not-built
+  ;; JVM only (`jvm-checks`): 3000 elements. A bound over one frame payload (16,378) is still not built, so a literal
+  ;; that would fit is sent as nodes: a known limit, not a promise (3000
+  ;; repeated i64: a 56 B literal, a bound of 24,048).
+  [env]
+  (let [st (store/mem-store)
+        h (v/hash (apply v/vector st (repeat 3000 (v/i64 st 7))))]
+    (is (< pack/default-max-literal (bound/literal-item-bound st h (atom {}))))
+    (is (= 56 (real-literal-item-bytes st h)))
+    (is (< 1 (count (:encs (sent st h items/default-max-literal-bytes)))))))
+
+(defn- no-node-item-under
+  "True when none of the node items sent is for a node of `x`'s subtree: `x`
+   arrived inside literal item(s)."
+  [st sent-hashes sent-encs x]
+  (let [under (into #{} (map gc/hash-key) (reachable-hashes st (v/hash x)))]
+    (not-any? (fn [[h e]] (and (= :node e) (contains? under (gc/hash-key h))))
+              (map vector sent-hashes sent-encs))))
+
+(defn nested-subtree
+  "A small subtree `x` (`n` x [str4], literal item `lit` B, bound over `cap`)
+   at depth 1, 2 and 3 in a map with a string of `filler` chars: the root is
+   over the cap (`cap`), so the maps and vectors above `x` are nodes. `x`
+   must come as literal(s) at every depth, with no node item of its own, and
+   the whole is about the filler plus `x`'s literal, not what the old gate sent."
+  [cap n filler max-bytes]
+  (let [st (store/mem-store)
+        x (vec-of-singletons st n)
+        big (v/string st (apply str (repeat filler \a)))
+        d1 (v/map st "big" big "x" x)
+        d2 (v/map st "big" big "v" (v/vector st (v/map st "k" x)))
+        d3 (v/map st "big" big "v" (v/vector st (v/map st "w" (v/vector st x))))]
+    (doseq [[label root] [["depth 1: {x}" d1] ["depth 2: {v [{k x}]}" d2] ["depth 3: {v [{w [x]}]}" d3]]
+            :let [h (v/hash root)
+                  {:keys [hashes encs covers items]} (items/encode-value st h {:max-literal-bytes cap})]]
+      (testing label
+        (is (some #(contains? % (gc/hash-key (v/hash x)))
+                  (map (fn [e c] (when (= :literal e) c)) encs covers))
+            "a literal item covers x")
+        (is (no-node-item-under st hashes encs x) "no node item of x was sent")
+        (is (< (reduce + (map bin/byte-len items)) max-bytes) "no more than the pages and x's literal")))))
+
+(defn a-small-subtree-deep-in-a-larger-value-is-sent-as-a-literal
+  ;; Cap 300, x = 19 x [str4] (literal 295 B, bound 390), a 350-char filler:
+  ;; under 2,500 B in all (the old gate: see the 4,096 B version).
+  ;; The 4,096 B version (300 x [str4], literal 3,948 B, bound 5,448, filler
+  ;; 4,200) is the JVM deftest.
+  [env]
+  (nested-subtree 300 19 350 2500))
+
+(defn a-string-or-blob-bound-is-exact-and-one-over-the-cap-is-not-built
+  ;; `build-literal` builds a literal whose bound is up to one frame payload (the
+  ;; bound is loose for runs and repeats), but a string and a blob have neither:
+  ;; their bound is the literal's exact size (5 B of framing, the bytes, the
+  ;; 37 B item header), so one over the cap is not built to find that out, even
+  ;; with a bound that fits a frame. At a 300 B cap (nbb): 258 chars is an item of
+  ;; 300, 259 is 301; 200 two-byte chars is 442.
+  [env]
+  (let [st (store/mem-store)
+        built (atom 0)
+        real pack/literal-of
+        text-of (fn [n ch] (apply str (repeat n ch)))
+        values [["string 100" (v/string st (text-of 100 \a))]
+                ["string 258 (item 300: the cap)" (v/string st (text-of 258 \a))]
+                ["string 259 (item 301)" (v/string st (text-of 259 \a))]
+                ["string 400 B (200 two-byte chars)" (v/string st (text-of 200 \u00e9))]
+                ["blob 259 (item 301)" (v/blob st (bytes-of 259))]]]
+    (with-redefs [pack/literal-of (fn [& args] (swap! built inc) (apply real args))]
+      (doseq [[label x] values
+              :let [h (v/hash x)
+                    entry (store/await (store/s-get st h))
+                    b (bound/literal-item-bound st h (atom {}))
+                    lit (real-literal-item-bytes st h)
+                    _ (reset! built 0)
+                    item (pack/encode-item st h entry {:max-literal 300 :cache (atom {})})]]
+        (testing label
+          (is (= b lit) "the bound is the exact literal item size")
+          (if (<= lit 300)
+            (do (is (= :literal (:encoding item)))
+                (is (= 1 @built)))
+            (do (is (= :node (:encoding item)))
+                (is (zero? @built) "over the cap by its bound: not built"))))))))
+
 (def slow-ms
   "nbb ceilings above `check/max-ms`, each with a JUSTIFICATION on its check.
    The JVM runs every check under `check/max-ms`."
   #?(:clj {}
      :cljs {"a-blob-in-a-vector-has-a-literal-that-round-trips" 3500
-            "alternating-one-byte-kinds-stay-in-a-minimum-frame" 12000}))
+            "alternating-one-byte-kinds-stay-in-a-minimum-frame" 16000}))
 
 (def checks
   {"string-and-blob-payload-counts-their-length-plus-framing" string-and-blob-payload-counts-their-length-plus-framing
@@ -734,8 +933,40 @@
    "an-inner-node-literal-that-does-not-round-trip-falls-back-to-its-node-item" an-inner-node-literal-that-does-not-round-trip-falls-back-to-its-node-item
    "a-node-whose-stored-size-is-over-the-cap-is-not-walked-for-a-bound" a-node-whose-stored-size-is-over-the-cap-is-not-walked-for-a-bound
    "a-string-over-the-cap-is-not-built-to-learn-it" a-string-over-the-cap-is-not-built-to-learn-it
+   "a-string-or-blob-bound-is-exact-and-one-over-the-cap-is-not-built" a-string-or-blob-bound-is-exact-and-one-over-the-cap-is-not-built
    "the-leaf-page-budget-is-4-kib-and-bounds-every-page" the-leaf-page-budget-is-4-kib-and-bounds-every-page
    "a-blob-in-a-vector-has-a-literal-that-round-trips" a-blob-in-a-vector-has-a-literal-that-round-trips
    "nth-reads-inside-the-page-without-interning-its-elements" nth-reads-inside-the-page-without-interning-its-elements
    "a-page-is-not-recounted-for-every-element" a-page-is-not-recounted-for-every-element
-   "alternating-one-byte-kinds-stay-in-a-minimum-frame" alternating-one-byte-kinds-stay-in-a-minimum-frame})
+   "alternating-one-byte-kinds-stay-in-a-minimum-frame" alternating-one-byte-kinds-stay-in-a-minimum-frame
+   "a-cold-value-whose-literal-fits-the-cap-is-one-literal-item" a-cold-value-whose-literal-fits-the-cap-is-one-literal-item
+   "a-repeated-value-is-one-literal-whatever-its-bound" a-repeated-value-is-one-literal-whatever-its-bound
+   "a-small-subtree-deep-in-a-larger-value-is-sent-as-a-literal" a-small-subtree-deep-in-a-larger-value-is-sent-as-a-literal})
+
+#?(:clj
+   (def jvm-checks
+     "The same checks at the real 4,096 B literal cap. They build up to 500 inner
+      values, which nbb does in several seconds (#63): JVM only, run from
+      `dacite.peer.literal-limits-test`. The sizes are the bug's window: the
+      literal fits up to N = 311 (4,091 B) of `[[s000] ...]` and the old gate
+      stopped at N = 224 (bound 4,080)."
+     ;; JUSTIFICATION for the time of the first (about 1.3 s on the JVM, over 1.5 s
+     ;; on a slow CI box): five vectors of 224 to 312 inner vectors, each built,
+     ;; encoded and verified by a receiver; the size of the window is the point
+     ;; of the pins (the literal fits to N = 311, the old gate stopped at 224).
+     {"the-4096-cap-boundary-pins-at-224-225-300-311-and-312"
+      (fn [_] (boundary-pins items/default-max-literal-bytes
+                             [[224 2960] [225 2973] [300 3948] [311 4091]
+                              ;; over the cap (4,104): split into nodes and the literal of
+                              ;; each inner vector, as before the fix (the property is for
+                              ;; a value under the cap, not for the pages of a larger one)
+                              [312 4104 [321 27562]]]))
+      "a-repeated-value-over-a-frame-bound-is-not-built"
+      a-repeated-value-over-a-frame-bound-is-not-built
+      "a-repeated-value-is-one-literal-at-the-4096-cap"
+      (fn [_] (repeats items/default-max-literal-bytes 500 1000))
+      "a-small-subtree-deep-in-a-value-is-a-literal-at-the-4096-cap"
+      ;; 300 x [str4] (literal 3,948 B, bound 5,448) under a 4,200-char string:
+      ;; about 9,800 B in all (about 4,850 of them the string's pages), where the old
+      ;; gate sent about 27,000 B for x alone
+      (fn [_] (nested-subtree items/default-max-literal-bytes 300 4200 10000))}))

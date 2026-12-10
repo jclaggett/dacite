@@ -26,6 +26,7 @@
             [dacite.peer.literal-limits-checks :as checks
              :refer [build literal-round-trips? one-byte-kinds reachable-hashes
                      text]]
+            [dacite.rooted.gc :as gc]
             [dacite.store :as store]
             [dacite.store.check :as check]
             [dacite.store.bound :as bound]
@@ -191,6 +192,17 @@
     ;; characters outside the BMP (a surrogate pair, four bytes)
     (gen/fmap (fn [n] [:astral n]) (gen/choose 0 4000))]))
 
+(defn- bound-misses
+  "The reports of `pack/*on-bound-miss*` that are a bug: a literal whose bound
+   was within the cap and that was over it anyway (the bound is an upper bound).
+   `build-literal` builds a literal when its bound is within one frame payload
+   (the real size check then enforces the cap), so it also reports the literals
+   whose bound was between the cap and a frame and whose real size is over the
+   cap. Those are the intended refusals (4,138 B string with a 4,138 bound and a
+   4,096 cap), not misses."
+  [misses]
+  (filter #(<= (long (:bound %)) (long (:max-literal %))) misses))
+
 (defn- check-shape
   "Nil when `shape` is fine, else a map saying what failed."
   [shape mf]
@@ -205,7 +217,7 @@
                                                           (frame/concat-bytes items))))
                 (catch Throwable e e))]
     (cond
-      (seq @misses) {:fail :bound-miss :shape shape :miss (first @misses)}
+      (seq (bound-misses @misses)) {:fail :bound-miss :shape shape :miss (first (bound-misses @misses))}
       (some #(> % cap) (map second (filter #(= :literal (first %)) (map vector encs sizes))))
       {:fail :literal-over-cap :shape shape}
       (and (>= mf frame/min-max-frame) (seq oversized))
@@ -236,6 +248,80 @@
              property-samples
              (prop/for-all [shape gen-shape]
                (nil? (check-shape shape mf))))]
+      (is (:pass? r) (str "max-frame " mf " seed " (:seed r)
+                          " failed on " (pr-str (:shrunk r)))))))
+
+;; ---------------------------------------------------------------------------
+;; The property: a value whose literal is under one page is sent as a literal
+;; ---------------------------------------------------------------------------
+
+(def ^:private gen-small-shape
+  "Shapes whose literal is mostly under one page, with the ones the bound
+   over-counts: vectors of one-element vectors, repeated i64 and repeated pairs
+   (the shapes of `gen-shape` are mostly far over a page)."
+  (gen/one-of
+   [(gen/fmap (fn [n] [:singletons n]) (gen/choose 1 330))
+    (gen/fmap (fn [n] [:sevens n]) (gen/choose 1 1500))
+    (gen/fmap (fn [n] [:pairs n]) (gen/choose 1 500))
+    (gen/fmap (fn [t] [:string t]) (gen/fmap (fn [n] (text n 5)) (gen/choose 0 4200)))
+    (gen/fmap (fn [n] [:ints n]) (gen/choose 0 400))
+    (gen/fmap (fn [n] [:nested n]) (gen/choose 1 60))
+    (gen/fmap (fn [[n sz]] [:map [n sz]]) (gen/tuple (gen/choose 1 30) (gen/choose 0 60)))]))
+
+(defn- must-be-literal?
+  "True when `h` is a value whose literal item fits the cap at frame size `mf`,
+   is shorter than the node items it replaces (the cold-send rule of
+   `shorter-wins?`) and has a bound that fits one frame payload (the build gate:
+   above it a value is never built, a known limit)."
+  [st h mf]
+  (let [cap (min items/default-max-literal-bytes (frame/max-literal-item mf))
+        lit (checks/real-literal-item-bytes st h)]
+    (boolean
+     (and lit (<= lit cap)
+          (<= (long (pack/literal-bound st h (atom {}))) (long pack/default-max-literal))
+          (< lit (reduce + (map bin/byte-len (:items (items/encode-value st h {:literals? false
+                                                                              :max-frame-bytes mf})))))))))
+
+(deftest property-a-cold-value-whose-literal-fits-a-page-is-one-literal
+  ;; JUSTIFICATION for the time (about 2 s, over 1.5 s): 10 generated values
+  ;; (up to 1,500 elements) at two frame sizes, each encoded twice (literals and
+  ;; node-only, for the "shorter than the nodes" rule), as the other test.check
+  ;; tests of this file; JVM only. Over the generated shapes, at both frame sizes: whatever the shape, a cold
+  ;; value whose literal fits the cap is exactly one literal item.
+  (doseq [mf [frame/min-max-frame frame/max-frame]]
+    (let [r (tc/quick-check
+             property-samples
+             (prop/for-all [shape gen-small-shape]
+               (let [st (store/mem-store)
+                     h (build st shape)]
+                 (or (not (must-be-literal? st h mf))
+                     (= [:literal] (:encs (items/encode-value st h {:max-frame-bytes mf})))))))]
+      (is (:pass? r) (str "max-frame " mf " seed " (:seed r)
+                          " failed on " (pr-str (:shrunk r)))))))
+
+(deftest property-a-small-subtree-in-a-larger-value-is-sent-as-literals
+  ;; The same, nested: the generated value sits at depth 2 in a map with a
+  ;; 4,200-character string, so the root is over the cap. When the value's
+  ;; literal fits, no node item of its own is sent: it comes inside literal(s).
+  ;; One frame size: the literal cap is 4,096 at both (it is the smaller of the
+  ;; cap and the frame's), so a second pass only repeats the work. JUSTIFICATION
+  ;; for the time (over 1.5 s): 10 generated values of up to a few thousand
+  ;; nodes each, built twice (alone and nested) and encoded, as the other test.check
+  ;; tests of this file; JVM only.
+  (doseq [mf [frame/max-frame]]
+    (let [r (tc/quick-check
+             property-samples
+             (prop/for-all [shape gen-small-shape]
+               (let [st (store/mem-store)
+                     h (build st shape)
+                     x (v/get-value st h)
+                     root (v/hash (v/map st "big" (v/string st (apply str (repeat 4200 \a)))
+                                         "v" (v/vector st (v/map st "k" x))))
+                     {:keys [hashes encs]} (items/encode-value st root {:max-frame-bytes mf})]
+                 (or (not (must-be-literal? st h mf))
+                     (let [under (into #{} (map gc/hash-key) (reachable-hashes st h))]
+                       (not-any? (fn [[hh e]] (and (= :node e) (contains? under (gc/hash-key hh))))
+                                 (map vector hashes encs)))))))]
       (is (:pass? r) (str "max-frame " mf " seed " (:seed r)
                           " failed on " (pr-str (:shrunk r)))))))
 
@@ -359,7 +445,10 @@
 
 (deftest the-bound-fits-means-the-stream-never-needed-a-second-try
   ;; encode-value reports a literal that its bound let through and that then
-  ;; did not fit or did not round-trip. None may.
+  ;; did not fit or did not round-trip. None may. (A literal whose bound was
+  ;; over the cap but within a frame is built and dropped on purpose: see
+  ;; `bound-misses`. A 4,138 B string is such a case, and the reports of it are
+  ;; not misses.)
   (let [misses (atom [])]
     (binding [pack/*on-bound-miss* #(swap! misses conj %)]
       (doseq [shape [[:string 30000] [:astral 4000] [:one-byte [[:u8 :char] 2 2600]]
@@ -369,7 +458,36 @@
         (let [st (store/mem-store)
               h (build st (if (= :string (first shape)) [:string (text (second shape) 5)] shape))]
           (is (seq (:items (items/encode-value st h {:max-frame-bytes mf})))))))
-    (is (empty? @misses) (pr-str (take 3 @misses)))))
+    (is (empty? (bound-misses @misses)) (pr-str (take 3 (bound-misses @misses))))))
+
+(deftest a-cold-value-whose-literal-fits-the-cap-is-one-literal-item
+  (run-check "a-cold-value-whose-literal-fits-the-cap-is-one-literal-item"))
+
+(deftest a-repeated-value-is-one-literal-whatever-its-bound
+  (run-check "a-repeated-value-is-one-literal-whatever-its-bound"))
+
+(deftest a-small-subtree-deep-in-a-larger-value-is-sent-as-a-literal
+  (run-check "a-small-subtree-deep-in-a-larger-value-is-sent-as-a-literal"))
+
+;; The same at the real cap (4,096), JVM only (`checks/jvm-checks`): nbb builds
+;; 300 inner vectors in several seconds (#63), so it runs the small-cap versions
+;; above. The last one pins a known limit (a bound over one frame is not built).
+(defn- run-jvm-check [name]
+  (let [{:keys [ms problems]} (check/run-one checks/jvm-checks env name)]
+    (is (empty? problems) (pr-str problems))
+    (is (<= ms check/max-ms) (str name " took " ms " ms"))))
+
+(deftest the-4096-cap-boundary-pins-at-224-225-300-311-and-312
+  (run-jvm-check "the-4096-cap-boundary-pins-at-224-225-300-311-and-312"))
+
+(deftest a-repeated-value-over-a-frame-bound-is-not-built
+  (run-jvm-check "a-repeated-value-over-a-frame-bound-is-not-built"))
+
+(deftest a-repeated-value-is-one-literal-at-the-4096-cap
+  (run-jvm-check "a-repeated-value-is-one-literal-at-the-4096-cap"))
+
+(deftest a-small-subtree-deep-in-a-value-is-a-literal-at-the-4096-cap
+  (run-jvm-check "a-small-subtree-deep-in-a-value-is-a-literal-at-the-4096-cap"))
 
 (deftest an-inner-node-literal-that-does-not-round-trip-falls-back-to-its-node-item
   (run-check "an-inner-node-literal-that-does-not-round-trip-falls-back-to-its-node-item"))
@@ -388,6 +506,9 @@
 
 (deftest a-string-over-the-cap-is-not-built-to-learn-it
   (run-check "a-string-over-the-cap-is-not-built-to-learn-it"))
+
+(deftest a-string-or-blob-bound-is-exact-and-one-over-the-cap-is-not-built
+  (run-check "a-string-or-blob-bound-is-exact-and-one-over-the-cap-is-not-built"))
 
 (deftest the-literal-cache-is-per-hash-per-cap
   (run-check "the-literal-cache-is-per-hash-per-cap"))
