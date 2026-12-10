@@ -6,8 +6,11 @@
    cut that short, at the price of a cliff).
    Here the answer is a number computed from the store entries, without
    building any form: the bytes the literal can take on the wire (wire-v1,
-   spec section 2) is at most `(literal-item-bound st h)`. A literal is built
-   only when that is at or under the cap, and then it fits.
+   spec section 2) is at most `(literal-item-bound st h)`. A literal whose
+   bound is at or under the cap always fits. The converse does not hold: the
+   bound can be far over the real size (see below), so `pack/build-literal`
+   also builds literals whose bound is up to one frame payload and checks their
+   real size. For a string and a blob the bound is exact.
 
    **A monoid, in memory only.** For a sequence (vector, set, string, and the
    `ft/*` nodes under them) the bound is a sum over its elements, kept as a

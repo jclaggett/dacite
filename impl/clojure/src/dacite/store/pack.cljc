@@ -680,12 +680,17 @@
   [hk budget max-literal])
 
 (def ^:dynamic *on-bound-miss*
-  "nil, or a function called with `{:hash :bound :size :why}` when a literal
-   whose bound fit the cap turned out over it (`:why :over-cap`). That must
-   not happen (the bound is an upper bound); tests bind this and assert it
-   stays unused. A literal that does not round-trip (an inner HAMT node, whose
-   hash is not that of the map its entries make) is not a size miss: it is the
-   old fallback to the node item and is not reported."
+  "nil, or a function called with `{:hash :bound :max-literal :size :why}` when
+   a literal was built and then found over the cap (`:why :over-cap`).
+
+   `build-literal` builds a literal when its bound is within one frame payload
+   (`default-max-literal`), which can be far over the cap, because the bound is
+   loose (see `build-literal`). So this is called for every such refusal, and
+   a caller that wants the bound's contract (\"a bound within the cap is never
+   over it\") checks `(<= bound max-literal)` itself: only that is a bug.
+   A literal that does not round-trip (an inner HAMT node, whose hash is not
+   that of the map its entries make) is not a size miss: it is the old
+   fallback to the node item and is not reported."
   nil)
 
 (defn literal-bound
@@ -706,34 +711,68 @@
   "True when the stored size of the node is already over `max-literal`.
    `:size-bytes` counts each element once with no compression, as the bound
    does, and not more than the bound counts, so no literal that the bound
-   would let through is skipped here: it only saves walking the node."
+   would let through is skipped here: it only saves walking the node. (The
+   caller passes the build gate, not the cap: a value of 1000 repeated i64
+   has a measure of 8,000 and a literal of 56 bytes.)"
   [entry max-literal]
   (when-let [sb (measured-size entry)]
     (> (host/word->long sb) (long max-literal))))
+
+(defn- speculative-gate?
+  "True for the entries whose literal is built when its bound is over the cap
+   but within one frame payload: a value (vector, map, set, ...) whose bound is
+   loose, so its literal may still fit. Not for a string or a blob (their bound
+   is the exact size of the literal: over the cap means over) and not for the
+   finger-tree and HAMT nodes inside a value (pieces of one, which a literal of
+   the whole value would already cover; building and dropping each page of a
+   long value costs time for nothing: a 64 KB blob took 5 times as long to
+   sync on nbb)."
+  [t]
+  (and (value-type? t)
+       (not (contains? #{"string" "blob"} (str t)))))
 
 (defn- build-literal
   "The literal item for `h`, or nil when it has none, cannot fit, or does not
    round-trip.
 
-   With a cap the literal is not built to find out whether it fits: its size
-   is bounded from the node first (`store.bound`, a sum with no run or repeat
-   compression) and a literal whose bound is over the cap is skipped (and
-   when the node's stored `:size-bytes` is over the cap already, the bound is
-   not even walked). When
-   the bound fits, the literal fits (a miss is reported to `*on-bound-miss*`);
-   it may still be refused for not round-trip (an inner HAMT node).
+   With a cap the literal is not built blindly: its size is bounded from the
+   node first (`store.bound`, a sum with no run or repeat compression; and
+   when the node's stored `:size-bytes` is over the gate below already, the
+   bound is not even walked). The bound is an upper bound and a loose one: it charges
+   a 6-byte run header to a group of one value (really 1 byte) and counts
+   repeated values every time. A value whose literal fits the cap could
+   therefore have a bound far over it, and gating on `bound <= cap` sent
+   such a value as nodes (300 x [str4]: a 3,948 byte literal, a 5,448 bound,
+   309 items and 26.6 KB). So the gate is one frame payload,
+   `(max max-literal default-max-literal)`: a literal is built when its bound
+   is within that, and the real size check below enforces the cap itself
+   (except for a string, a blob and the tree nodes inside a value,
+   `speculative-gate?`: the gate is the cap). A literal over the cap is built and dropped (reported to `*on-bound-miss*`);
+   a value whose bound is over a frame payload is still never built. The
+   property: a value whose literal item fits the cap and whose bound fits a
+   frame is sent as one literal, at any depth. It may still be refused for
+   not round-trip (an inner HAMT node).
    Without a cap the size cue and the budget decide, as before."
   [st h entry {:keys [budget max-literal bound-cache]}]
-  (let [t (types/entry-type entry)]
+  (let [t (types/entry-type entry)
+        ;; the largest bound at which a literal is built (see above): one frame
+        ;; payload for a value with a loose bound, else the cap itself
+        gate (when max-literal
+               (if (speculative-gate? t)
+                 (max (long max-literal) (long default-max-literal))
+                 (long max-literal)))
+        bound (when (and max-literal
+                         (or (value-type? t) (tree-internal-type? t))
+                         (not (over-cap-by-measure? entry gate)))
+                (literal-bound st h bound-cache))]
     (when (and (or (value-type? t) (tree-internal-type? t))
                (if max-literal
-                 (and (not (over-cap-by-measure? entry max-literal))
-                      (when-let [b (literal-bound st h bound-cache)]
-                        (<= (long b) (long max-literal))))
+                 (and bound (<= (long bound) (long gate)))
                  (not (clearly-oversized? entry budget))))
       (let [miss! (fn [why size]
                     (when (and max-literal *on-bound-miss*)
-                      (*on-bound-miss* {:hash h :size size :why why}))
+                      (*on-bound-miss* {:hash h :bound bound :max-literal max-literal
+                                        :size size :why why}))
                     nil)
             form (try (literal-of st h)
                       (catch #?(:clj Throwable :cljs :default) _ nil))]
