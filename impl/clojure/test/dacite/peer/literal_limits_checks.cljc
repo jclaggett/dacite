@@ -411,11 +411,12 @@
                still be 6 times the limit of 100)
    :one-byte-run  elements per case in
                `alternating-one-byte-kinds-stay-in-a-minimum-frame` (JVM 3000,
-               about 1.8 s a case on nbb, 2.2 s since the literal gate is one
-               frame payload). At 1000 every case is now one literal (it was
-               node items and literals in five of six; the JVM's 3000 are still
-               several items); at 800 or fewer it is one literal as well, which
-               nbb takes longer to build"
+               about 1.8 s a case on nbb). At 1000 with the default cap every
+               case is one literal since the literal gate is one frame payload;
+               the check passes a 1,500 B literal cap on nbb so the stream is
+               node items and literals (`min-frame-node-opts`). At 800 or fewer
+               the whole value is one literal in every case, which nbb takes
+               longer to build"
   {:inner-map [30 40]
    :leaf-strings 500
    :blob-run 100
@@ -715,17 +716,30 @@
         (is (some? h))
         (is (< @calls 100) (str @calls " recounts for " n " appends"))))))
 
+(defn- min-frame-node-opts
+  "The options of `alternating-one-byte-kinds-stay-in-a-minimum-frame`: the
+   minimum frame, and on nbb a 1,500 B literal cap. With the default cap (4,096)
+   and the literal gate at one frame payload (the nested-literal fix) all six
+   nbb cases (1,000 elements, literals of 2.0 to 3.8 KB) are one literal, so the
+   node items the check was written for are not sent. A 1,500 B cap makes each
+   case 3 node items and 2 literals. The JVM (3,000 elements) is node items and
+   literals with the default cap."
+  []
+  (cond-> {:max-frame-bytes frame/min-max-frame}
+    #?(:cljs true :clj false) (assoc :max-literal-bytes 1500)))
+
 ;; JUSTIFICATION for the time (rule: a check over about 1.5 s needs one): about
 ;; 4.5 s on nbb: six cases, each a 1000-element vector (about 0.5 s to build,
 ;; #63) and a min-frame stream. Fewer elements make the stream one literal,
-;; which is slower and no longer the JVM's shape (`nbb-cases`). CI took
-;; 6.2 s, so its nbb ceiling in `slow-ms` was 12 s (about 2x CI). Since the
-;; literal gate is one frame payload (the nested-literal fix) all six cases are
-;; one literal on nbb (2.0 to 3.8 KB, under the 4,096 B cap; five of them were
-;; 5 items and 2.5 to 3.5 KB), built once, which costs more than the node items
-;; did: 9.3 s to 13 s on the box (1.4x), so the ceiling is 16 s. The JVM's 3000
-;; elements are still several items. It is the cost of the property, not a
-;; regression of the stream: the bytes sent are fewer.
+;; which is slower and no longer the JVM's shape (`nbb-cases`). With the
+;; default cap (4,096) and the literal gate at one frame payload (the
+;; nested-literal fix) all six nbb cases were one literal, built once: 11 to
+;; 13 s on this box and 15.5 s on the review's box, so the ceiling went to 16 s
+;; and the node items the check was written for were not sent. nbb now passes a
+;; 1,500 B literal cap (see `min-frame-node-opts`): the stream is node items
+;; and literals again, 6.6 to 9.7 s here. The review's box was about 1.4x this
+;; one (15.5 s against 11 to 13 s), so about 13.5 s there for 9.7 s here. The
+;; ceiling is 14 s: above that estimate, under the 16 s it had.
 (defn alternating-one-byte-kinds-stay-in-a-minimum-frame
   ;; The review's cases: 6 000 elements of two kinds, one at a time. A node
   ;; item was 8 261 bytes for u8/char, over the minimum frame's cap of 8 149.
@@ -738,9 +752,9 @@
           h (build st [:one-byte [kinds len #?(:clj 3000 :cljs (:one-byte-run nbb-cases))]])
           sizes (map #(bin/byte-len (reveal/encode-page st {:hash %})) (reveal/page-order st h))]
       (is (<= (apply max sizes) frame/max-node-item-bytes) label)
-      (is (empty? (:oversized (items/encode-value
-                               st h {:max-frame-bytes frame/min-max-frame})))
-          label))))
+      (let [{:keys [encs oversized]} (items/encode-value st h (min-frame-node-opts))]
+        (is (empty? oversized) label)
+        (is (some #{:node} encs) (str label ": the stream has node items"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; A value whose literal fits the cap is sent as a literal, at any depth
@@ -907,7 +921,7 @@
    The JVM runs every check under `check/max-ms`."
   #?(:clj {}
      :cljs {"a-blob-in-a-vector-has-a-literal-that-round-trips" 3500
-            "alternating-one-byte-kinds-stay-in-a-minimum-frame" 16000}))
+            "alternating-one-byte-kinds-stay-in-a-minimum-frame" 14000}))
 
 (def checks
   {"string-and-blob-payload-counts-their-length-plus-framing" string-and-blob-payload-counts-their-length-plus-framing
