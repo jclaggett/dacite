@@ -549,23 +549,26 @@
    (`perf/wire-headline-smoke-row`), at the default payload and at 300 B, and
    compare with `smoke-headline-pinned`. A nil cold overhead (the stream-only
    part) is not compared."
-  [nm parts]
-  (let [row (perf/wire-headline-smoke-row nm parts)]
+  ([nm parts] (smoke-wire-headline nm parts nil))
+  ([nm parts stream-ops]
+  (let [row (perf/wire-headline-smoke-row nm parts stream-ops)]
     (doseq [payload [perf/default-payload 300]
             :let [h (first (perf/headline-rows :wire [row] payload))
                   want (get smoke-headline-pinned [nm payload])
                   ks (if (:cold row) headline-ks (rest headline-ks))]]
       (is (= payload (:payload h)) "the headline records its payload")
       (is (= (mapv (zipmap headline-ks want) ks) (mapv #(% h) ks))
-          (str nm " smoke wire headline at " payload " B, as pinned")))))
+          (str nm " smoke wire headline at " payload " B, as pinned"))))))
 
-(defn records-smoke-wire-headline [_] (smoke-wire-headline "records" #{:cold :resync :stream}))
+(defn records-smoke-wire-headline-cold-and-resync [_] (smoke-wire-headline "records" #{:cold :resync}))
+(defn records-smoke-wire-headline-stream [_] (smoke-wire-headline "records" #{:stream}))
 (defn text-document-smoke-wire-headline-cold-and-resync [_] (smoke-wire-headline "text-document" #{:cold :resync}))
 (defn text-document-smoke-wire-headline-stream [_] (smoke-wire-headline "text-document" #{:stream}))
 (defn time-series-smoke-wire-headline-cold-and-resync [_] (smoke-wire-headline "time-series" #{:cold :resync}))
 (defn time-series-smoke-wire-headline-stream [_] (smoke-wire-headline "time-series" #{:stream}))
 (defn nested-config-smoke-wire-headline-cold-and-resync [_] (smoke-wire-headline "nested-config" #{:cold :resync}))
-(defn nested-config-smoke-wire-headline-stream [_] (smoke-wire-headline "nested-config" #{:stream}))
+(defn nested-config-smoke-wire-headline-stream-operation-1 [_] (smoke-wire-headline "nested-config" #{:stream} #{0}))
+(defn nested-config-smoke-wire-headline-stream-operation-2 [_] (smoke-wire-headline "nested-config" #{:stream} #{1}))
 
 (defn payload-must-be-a-positive-integer
   "`--payload` takes a positive integer number of bytes: 0, negative,
@@ -797,13 +800,15 @@
    "nested-config-stream-operation-1" nested-config-stream-operation-1
    "nested-config-stream-operation-2" nested-config-stream-operation-2
    "headline-is-cold-overhead-and-bytes-per-edit" headline-is-cold-overhead-and-bytes-per-edit
-   "records-smoke-wire-headline" records-smoke-wire-headline
+   "records-smoke-wire-headline-cold-and-resync" records-smoke-wire-headline-cold-and-resync
+   "records-smoke-wire-headline-stream" records-smoke-wire-headline-stream
    "text-document-smoke-wire-headline-cold-and-resync" text-document-smoke-wire-headline-cold-and-resync
    "text-document-smoke-wire-headline-stream" text-document-smoke-wire-headline-stream
    "time-series-smoke-wire-headline-cold-and-resync" time-series-smoke-wire-headline-cold-and-resync
    "time-series-smoke-wire-headline-stream" time-series-smoke-wire-headline-stream
    "nested-config-smoke-wire-headline-cold-and-resync" nested-config-smoke-wire-headline-cold-and-resync
-   "nested-config-smoke-wire-headline-stream" nested-config-smoke-wire-headline-stream
+   "nested-config-smoke-wire-headline-stream-operation-1" nested-config-smoke-wire-headline-stream-operation-1
+   "nested-config-smoke-wire-headline-stream-operation-2" nested-config-smoke-wire-headline-stream-operation-2
    "payload-must-be-a-positive-integer" payload-must-be-a-positive-integer
    "dedup-wins-on-the-edge-fixtures" dedup-wins-on-the-edge-fixtures
    "storage-measures-every-fixture-on-every-backend" storage-measures-every-fixture-on-every-backend

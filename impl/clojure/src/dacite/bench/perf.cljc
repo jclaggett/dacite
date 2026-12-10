@@ -815,11 +815,16 @@
    connection; the stream (a sync after every operation) on a second
    connection whose client store already holds the value (its entries are
    copied in, as in `wire-stream-op`), so the value is not read cold again.
-   The stream carries `:op-messages`, the messages of each operation. For the
+   `parts` selects the parts to measure (default all three). `stream-ops`, a
+   set of operation indexes, keeps only those operations of the stream (nil:
+   all); the client's store then already holds the version before the first
+   of them, so the operations before it are not synced. The stream carries
+   `:op-messages`, the messages of each kept operation. For the
    realistic fixtures the parts equal those of `wire-row`, so the headline of
    this row is the headline `wire-rows` prints for the fixture."
   ([nm] (wire-headline-smoke-row nm #{:cold :resync :stream}))
-  ([nm parts]
+  ([nm parts] (wire-headline-smoke-row nm parts nil))
+  ([nm parts stream-ops]
   (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
         src (store/mem-store)
         plain ((:plain fx))
@@ -835,15 +840,22 @@
         net (peer-net src dst)
         cold (when (:cold parts) (phase (transfer! net x) (raw/raw-size plain)))
         resync (when (:resync parts) (phase (transfer! net x') (raw/novel-size plain plain')))
+        all-ops ((:stream fx))
+        start (if (seq stream-ops) (apply min stream-ops) 0)
+        held (if (zero? start) xv (->value src (:plain (nth all-ops (dec start)))))
         sdst (store/mem-store)
-        _ (copy-entries! src sdst x)
+        _ (copy-entries! src sdst (v/hash held))
         snet (peer-net src sdst)
-        steps (loop [ops (when (:stream parts) ((:stream fx))) cur xv out []]
-                (if-let [op (first ops)]
-                  (let [nxt (next-version src cur op)]
-                    (recur (next ops) nxt
-                           (conj out (assoc (transfer! snet (v/hash nxt)) :raw-bytes (:raw-novel op)))))
-                  out))]
+        steps (loop [i start cur held out []]
+                (if (or (not (:stream parts)) (= i (count all-ops)))
+                  out
+                  (let [op (nth all-ops i)
+                        nxt (next-version src cur op)
+                        m (transfer! snet (v/hash nxt))]
+                    (recur (inc i) nxt
+                           (if (or (nil? stream-ops) (contains? stream-ops i))
+                             (conj out (assoc m :raw-bytes (:raw-novel op)))
+                             out)))))]
     (cond-> {:fixture nm}
       cold (assoc :cold cold)
       resync (assoc :resync resync)

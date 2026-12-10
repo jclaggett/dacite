@@ -107,8 +107,11 @@
 (deftest headline-is-cold-overhead-and-bytes-per-edit
   (run-check "headline-is-cold-overhead-and-bytes-per-edit"))
 
-(deftest records-smoke-wire-headline
-  (run-check "records-smoke-wire-headline"))
+(deftest records-smoke-wire-headline-cold-and-resync
+  (run-check "records-smoke-wire-headline-cold-and-resync"))
+
+(deftest records-smoke-wire-headline-stream
+  (run-check "records-smoke-wire-headline-stream"))
 
 (deftest text-document-smoke-wire-headline-cold-and-resync
   (run-check "text-document-smoke-wire-headline-cold-and-resync"))
@@ -125,8 +128,11 @@
 (deftest nested-config-smoke-wire-headline-cold-and-resync
   (run-check "nested-config-smoke-wire-headline-cold-and-resync"))
 
-(deftest nested-config-smoke-wire-headline-stream
-  (run-check "nested-config-smoke-wire-headline-stream"))
+(deftest nested-config-smoke-wire-headline-stream-operation-1
+  (run-check "nested-config-smoke-wire-headline-stream-operation-1"))
+
+(deftest nested-config-smoke-wire-headline-stream-operation-2
+  (run-check "nested-config-smoke-wire-headline-stream-operation-2"))
 
 (deftest payload-must-be-a-positive-integer
   (run-check "payload-must-be-a-positive-integer"))
