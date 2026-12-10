@@ -587,7 +587,7 @@
   [src dst]
   (let [clock (atom 0)
         resp (atom {:msgs 0 :bytes 0})
-        [ca cb] (mem/connect {})
+        [ca cb] (mem/connect {:log-sent? true})
         rl (link/links)
         cl (link/links)
         ropts (link/responder-opts rl)
@@ -957,26 +957,29 @@
 (defn- packet-headline
   "The packet columns of a wire headline row, from the fixture's edits (one
    per sync, `wire-edits`) at `payload` bytes per packet: for Dacite,
-   `:packets-per-sync` / `:max-packets-per-sync` (every message of the sync,
-   each rounded up to whole packets and summed) and `:data-packets-per-sync` /
-   `:max-data-packets-per-sync` (the data messages, those the responder
-   sends); for raw, `:raw-packets-per-sync` / `:raw-max-packets-per-sync`.
+   `:packets-per-sync-x10` / `:max-packets-per-sync` (every message of the
+   sync, each rounded up to whole packets and summed) and
+   `:data-packets-per-sync-x10` / `:max-data-packets-per-sync` (the data
+   messages, those the responder sends); for raw, `:raw-packets-per-sync-x10`
+   / `:raw-max-packets-per-sync` and the same pair for its data message.
    Raw is one data message of the edit's novel bytes, so its total per sync
    and its data message are the same count, ceil(novel raw bytes / payload).
-   Means are over the edits (sum / edits, rounded half up)."
+   Means are over the edits, in tenths of a packet (an integer, so the JVM
+   and nbb agree): `:packets-per-sync-x10` is 10 x sum / edits, rounded half
+   up, printed with one decimal (review #96 P3-3). Maxima are whole packets."
   [edits payload]
   (let [n (count edits)
         d (mapv #(sync-packets (:messages %) payload) edits)
         r (mapv #(packets (:raw-bytes %) payload) edits)
-        mean (fn [xs] (when (pos? n) (round-div (reduce + 0 xs) n)))
+        mean-x10 (fn [xs] (when (pos? n) (round-div (* 10 (reduce + 0 xs)) n)))
         mx (fn [xs] (when (seq xs) (apply max xs)))]
-    {:packets-per-sync (mean (map :packets d))
+    {:packets-per-sync-x10 (mean-x10 (map :packets d))
      :max-packets-per-sync (mx (map :packets d))
-     :data-packets-per-sync (mean (map :data-packets d))
+     :data-packets-per-sync-x10 (mean-x10 (map :data-packets d))
      :max-data-packets-per-sync (mx (map :data-packets d))
-     :raw-packets-per-sync (mean r)
+     :raw-packets-per-sync-x10 (mean-x10 r)
      :raw-max-packets-per-sync (mx r)
-     :raw-data-packets-per-sync (mean r)
+     :raw-data-packets-per-sync-x10 (mean-x10 r)
      :raw-max-data-packets-per-sync (mx r)}))
 
 (defn headline-rows

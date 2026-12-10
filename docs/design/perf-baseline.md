@@ -255,17 +255,25 @@ the tiniest edit, so the headline of each fixture now shows two numbers:
   maximum is `:max-op-bytes`).
 
 The wire headline also shows **real packets per sync**, counted per message
-(Jonathan's decision on the review's P2-2): each wire message of a sync is
+(Jonathan's decision on the review's P2-2): each wire message of an edit sync is
 rounded up to whole packets, `ceil(message bytes / payload)`, and the packets
 are summed per sync. Two columns each, for Dacite and for raw (mean / max
 across the fixture's re-sync and its stream, as for bytes per edit):
 
-* **packets/sync**: every message of the sync, both directions. A re-sync is
-  three messages: the client's request (173 B), the responder's data message,
-  and the client's ack (60 B). At 1,200 B each client message is one packet,
-  so Dacite's packets/sync is its data-message packets plus 2.
+* **packets/sync** (informational only): every message of the sync, both
+  directions. An edit sync (re-sync or stream op) is three messages: the
+  client's request (173 B), the responder's data message, and the client's
+  ack (60 B). At 1,200 B each client message is one packet, so Dacite's
+  packets/sync is its data-message packets plus 2. (A cold read larger than
+  the 16 KB frame splits its data across several responder messages; the
+  headline counts only edit syncs.)
 * **data-msg packets**: only the data messages, the ones the responder sends,
-  which carry the items (one per sync for the realistic fixtures).
+  which carry the items (one per edit sync for the realistic fixtures). The
+  target is measured on this column.
+
+Packet means are printed with one decimal (stored as tenths of a packet),
+so a mean between two whole numbers is not rounded away; maxima are whole
+packets.
 
 Raw is one data message of the edit's novel bytes, with no request or ack of
 its own, so raw's packets/sync and raw's data-msg packets are the same count,
@@ -273,9 +281,11 @@ its own, so raw's packets/sync and raw's data-msg packets are the same count,
 `--payload BYTES` and defaults to 1,200 B (WebRTC data channels); 0, a
 negative number, a non-numeric value or a missing value is rejected with
 `--payload needs a positive integer number of bytes`.
-**Target: a single-value edit fits in one packet.** Today no
-realistic fixture meets it on the wire: one edit takes 4 to 9 packets per
-sync (2 to 7 for its data message), where raw's novel bytes fit in one.
+**Target: a single-value edit fits in one packet, measured on the
+data-message packets (Jonathan's decision); packets per sync (request + data
++ ack) is informational only.** Today no realistic fixture meets it on the
+wire: their data messages take 2 to 7 packets at 1,200 B (4 to 9 packets per
+sync), where raw's novel bytes fit in one.
 
 Edge fixtures are left out. Every run prints these two tables under the full
 per-row tables (`perf/headline-rows`) and saves them in the EDN file
@@ -310,17 +320,17 @@ Wire, headline:
 == wire headline ==
 fixture          cold ovh%  bytes/edit mean / max  Dacite packets/sync mean / max (1,200 B)  Dacite data-msg packets mean / max  raw packets/sync mean / max  raw data-msg packets mean / max
 ---------------  ---------  ---------------------  ----------------------------------------  ----------------------------------  ---------------------------  -------------------------------
-small-map           106.4%              548 / 548                                     3 / 3                               1 / 1                        1 / 1                            1 / 1
-deep-nested-map      19.3%          3,600 / 3,600                                     5 / 5                               3 / 3                        1 / 1                            1 / 1
-large-vector          9.3%          6,698 / 6,698                                     8 / 8                               6 / 6                        1 / 1                            1 / 1
-large-blob            6.7%          7,138 / 7,138                                     8 / 8                               6 / 6                        1 / 1                            1 / 1
-string-vector         8.0%          3,791 / 3,791                                     5 / 5                               3 / 3                        1 / 1                            1 / 1
-blob-vector           8.0%          3,787 / 3,787                                     5 / 5                               3 / 3                        1 / 1                            1 / 1
-records              45.4%          4,190 / 4,214                                     6 / 6                               4 / 4                        1 / 1                            1 / 1
-text-document        10.4%          4,763 / 6,612                                     6 / 8                               4 / 6                        1 / 1                            1 / 1
-time-series          16.6%          5,915 / 7,666                                     7 / 9                               5 / 7                        1 / 1                            1 / 1
-nested-config        32.6%          2,511 / 3,536                                     4 / 5                               2 / 3                        1 / 1                            1 / 1
-Per fixture: the overhead of its cold send, and the bytes per edit (mean and max across its re-sync and its stream). Packets are counted per message: each wire message of a sync is rounded up to whole packets of 1,200 B, and the packets are summed per sync (packets/sync); data-msg packets counts only the data messages (those the responder sends). Raw is one data message of the edit's novel bytes, so its two counts are equal. Target: a single-value edit fits in one packet. Edge fixtures excluded.
+small-map           106.4%              548 / 548                                   3.0 / 3                             1.0 / 1                      1.0 / 1                          1.0 / 1
+deep-nested-map      19.3%          3,600 / 3,600                                   5.0 / 5                             3.0 / 3                      1.0 / 1                          1.0 / 1
+large-vector          9.3%          6,698 / 6,698                                   8.0 / 8                             6.0 / 6                      1.0 / 1                          1.0 / 1
+large-blob            6.7%          7,138 / 7,138                                   8.0 / 8                             6.0 / 6                      1.0 / 1                          1.0 / 1
+string-vector         8.0%          3,791 / 3,791                                   5.0 / 5                             3.0 / 3                      1.0 / 1                          1.0 / 1
+blob-vector           8.0%          3,787 / 3,787                                   5.0 / 5                             3.0 / 3                      1.0 / 1                          1.0 / 1
+records              45.4%          4,190 / 4,214                                   6.0 / 6                             4.0 / 4                      1.0 / 1                          1.0 / 1
+text-document        10.4%          4,763 / 6,612                                   6.4 / 8                             4.4 / 6                      1.0 / 1                          1.0 / 1
+time-series          16.6%          5,915 / 7,666                                   7.3 / 9                             5.3 / 7                      1.0 / 1                          1.0 / 1
+nested-config        32.6%          2,511 / 3,536                                   4.3 / 5                             2.3 / 3                      1.0 / 1                          1.0 / 1
+Per fixture: the overhead of its cold send, and the bytes per edit (mean and max across its re-sync and its stream). Packets are counted per message: each wire message of an edit sync (re-sync or stream op) is rounded up to whole packets of 1,200 B, and the packets are summed per sync (packets/sync, request + data + ack: informational only); data-msg packets counts only the data messages (those the responder sends). Raw is one data message of the edit's novel bytes, so its two counts are equal. Target: a single-value edit fits in one packet, measured on data-msg packets. Edge fixtures excluded.
 ```
 
 The realistic fixtures are the targets; the others are kept for history.
