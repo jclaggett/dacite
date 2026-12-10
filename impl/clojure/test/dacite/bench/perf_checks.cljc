@@ -481,8 +481,9 @@
   "The headline of a run (`perf/headline-rows`): per fixture that is not an
    edge fixture, the overhead of its cold send and the bytes per edit, mean
    and max across its edit (storage) or re-sync (wire) and its stream. Wire
-   adds packets per edit, ceil(bytes per edit / payload), for Dacite and for
-   raw, with the payload configurable (default 1,200 B)."
+   adds real packets per sync, each message rounded up to whole packets and
+   summed, in total and for the data messages, for Dacite and for raw, with
+   the payload configurable (default 1,200 B)."
   [_]
   (let [storage [{:fixture "a" :backend "mem" :raw-bytes 10 :bytes 20 :excess 10 :ovh-bp 10000
                   :edit {:raw-bytes 1 :bytes 50 :excess 49 :ovh-bp 490000}
@@ -492,10 +493,18 @@
                  {:fixture "b" :backend "mem" :raw-bytes 10 :bytes 30 :excess 20 :ovh-bp 20000
                   :stream {:raw-bytes 2 :bytes 100 :excess 98 :ovh-bp 490000 :ops 2 :max-op-bytes 60}}]
         wire [{:fixture "b" :cold {:raw-bytes 5 :bytes 6 :excess 1 :ovh-bp 2000}
-               :resync {:raw-bytes 1 :bytes 1300 :excess 1299 :ovh-bp 30000}
+               :resync {:raw-bytes 1 :bytes 1300 :excess 1299 :ovh-bp 30000
+                        :messages [{:from :client :bytes 173} {:from :responder :bytes 1067}
+                                   {:from :client :bytes 60}]}
                :cold-changed {:raw-bytes 5 :bytes 6 :excess 1 :ovh-bp 2000}
                :stream {:raw-bytes 4 :bytes 5000 :excess 4996 :ovh-bp 40000 :ops 4
-                        :bytes-per-op 1250 :max-op-bytes 1400 :max-raw-op-bytes 1}}]]
+                        :bytes-per-op 1250 :max-op-bytes 1400 :max-raw-op-bytes 1
+                        :op-messages [{:raw-bytes 1
+                                       :messages [{:from :client :bytes 173} {:from :responder :bytes 1167}
+                                                  {:from :client :bytes 60}]}
+                                      {:raw-bytes 1
+                                       :messages [{:from :client :bytes 173} {:from :responder :bytes 2500}
+                                                  {:from :client :bytes 60}]}]}}]]
     (is (= [{:fixture "a" :cold-ovh-bp 10000 :bytes-per-edit 30 :max-bytes-per-edit 50}
             {:fixture "b" :cold-ovh-bp 20000 :bytes-per-edit 50 :max-bytes-per-edit 60}]
            (perf/headline-rows :storage storage))
@@ -503,15 +512,77 @@
     (is (= [{:fixture "b" :cold-ovh-bp 2000 :bytes-per-edit 1260 :max-bytes-per-edit 1400
              :payload 1200
              :raw-bytes-per-edit 1 :raw-max-bytes-per-edit 1
-             :packets-per-edit 2 :max-packets-per-edit 2
-             :raw-packets-per-edit 1 :raw-max-packets-per-edit 1}]
+             :packets-per-sync 4 :max-packets-per-sync 5
+             :data-packets-per-sync 2 :max-data-packets-per-sync 3
+             :raw-packets-per-sync 1 :raw-max-packets-per-sync 1
+             :raw-data-packets-per-sync 1 :raw-max-data-packets-per-sync 1}]
            (perf/headline-rows :wire wire))
-        "wire: cold overhead; bytes per edit over the re-sync and the stream; packets at 1,200 B")
-    (is (= 1 (:packets-per-edit (first (perf/headline-rows :wire wire 2000))))
-        "the payload is configurable: 1,260 B is one packet of 2,000 B")
+        "wire: cold overhead; bytes per edit over the re-sync and the stream; real packets per message at 1,200 B")
+    (is (= [5 3] ((juxt :packets-per-sync :data-packets-per-sync) (first (perf/headline-rows :wire wire 600))))
+        "the payload is configurable: at 600 B the data messages take 2, 2 and 5 packets")
     (is (= [0 1 2 3] (mapv #(perf/packets % 1200) [0 1200 1201 2401])) "packets = ceil(bytes / payload)")
-    (is (str/includes? (run/headline-table :wire (perf/headline-rows :wire wire)) "packets/edit")
-        "the wire headline prints packets per edit")))
+    (is (every? #(str/includes? (run/headline-table :wire (perf/headline-rows :wire wire)) %)
+                ["Dacite packets/sync" "Dacite data-msg packets" "raw packets/sync" "raw data-msg packets"])
+        "the wire headline prints the four packet columns")))
+
+(def ^:private headline-ks
+  [:cold-ovh-bp :bytes-per-edit :max-bytes-per-edit
+   :packets-per-sync :max-packets-per-sync :data-packets-per-sync :max-data-packets-per-sync
+   :raw-packets-per-sync :raw-max-packets-per-sync
+   :raw-data-packets-per-sync :raw-max-data-packets-per-sync])
+
+(def ^:private smoke-headline-pinned
+  "The smoke wire headline of the realistic fixtures, as the values of
+   `headline-ks`, at the default payload (1,200 B) and at 300 B."
+  {["records" 1200] [8287 651 651 3 3 1 1 1 1 1 1]
+   ["records" 300] [8287 651 651 4 4 2 2 1 1 1 1]
+   ["text-document" 1200] [9791 568 568 3 3 1 1 1 1 1 1]
+   ["text-document" 300] [9791 568 568 4 4 2 2 1 1 1 1]
+   ["time-series" 1200] [12381 517 517 3 3 1 1 1 1 1 1]
+   ["time-series" 300] [12381 517 517 3 3 1 1 1 1 1 1]
+   ["nested-config" 1200] [4364 1106 1106 3 3 1 1 1 1 1 1]
+   ["nested-config" 300] [4364 1106 1106 5 5 3 3 1 1 1 1]})
+
+(defn- smoke-wire-headline
+  "Run the real wire headline path (`perf/headline-rows` on measured wire rows)
+   at smoke scale for realistic fixture `nm`, on the parts `parts` of its row
+   (`perf/wire-headline-smoke-row`), at the default payload and at 300 B, and
+   compare with `smoke-headline-pinned`. A nil cold overhead (the stream-only
+   part) is not compared."
+  [nm parts]
+  (let [row (perf/wire-headline-smoke-row nm parts)]
+    (doseq [payload [perf/default-payload 300]
+            :let [h (first (perf/headline-rows :wire [row] payload))
+                  want (get smoke-headline-pinned [nm payload])
+                  ks (if (:cold row) headline-ks (rest headline-ks))]]
+      (is (= payload (:payload h)) "the headline records its payload")
+      (is (= (mapv (zipmap headline-ks want) ks) (mapv #(% h) ks))
+          (str nm " smoke wire headline at " payload " B, as pinned")))))
+
+(defn records-smoke-wire-headline [_] (smoke-wire-headline "records" #{:cold :resync :stream}))
+(defn text-document-smoke-wire-headline [_] (smoke-wire-headline "text-document" #{:cold :resync :stream}))
+(defn time-series-smoke-wire-headline [_] (smoke-wire-headline "time-series" #{:cold :resync :stream}))
+(defn nested-config-smoke-wire-headline-cold-and-resync [_] (smoke-wire-headline "nested-config" #{:cold :resync}))
+(defn nested-config-smoke-wire-headline-stream [_] (smoke-wire-headline "nested-config" #{:stream}))
+
+(defn payload-must-be-a-positive-integer
+  "`--payload` takes a positive integer number of bytes: 0, negative,
+   non-numeric and missing values are rejected with a clear error, and so is
+   a bad payload passed to `perf/packets` (which divides by it)."
+  [_]
+  (let [msg (fn [args] (try (run/parse-args args) nil
+                            (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (ex-message e))))]
+    (is (= 1200 (:payload (run/parse-args ["wire" "--payload" "1200"]))) "a positive integer is accepted")
+    (is (= 300 (:payload (run/parse-args ["--payload" "300" "wire"]))) "anywhere on the command line")
+    (doseq [bad ["0" "-5" "abc" "1.5" "" nil]]
+      (is (= (str "--payload needs a positive integer number of bytes, got " (if (nil? bad) "nothing" (pr-str bad)))
+             (msg (if (nil? bad) ["wire" "--payload"] ["wire" "--payload" bad])))
+          (str "--payload " (pr-str bad) " is rejected with a clear error")))
+    (doseq [bad [0 -1 1.5 nil]]
+      (is (= (str "payload must be a positive integer number of bytes, got " (pr-str bad))
+             (try (perf/packets 1000 bad) nil
+                  (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e (ex-message e))))
+          (str "packets rejects payload " (pr-str bad))))))
 
 (defn dedup-wins-on-the-edge-fixtures
   "The 64 KiB zero blob is 16 identical pages that Dacite stores and sends once:
@@ -724,6 +795,12 @@
    "nested-config-stream-operation-1" nested-config-stream-operation-1
    "nested-config-stream-operation-2" nested-config-stream-operation-2
    "headline-is-cold-overhead-and-bytes-per-edit" headline-is-cold-overhead-and-bytes-per-edit
+   "records-smoke-wire-headline" records-smoke-wire-headline
+   "text-document-smoke-wire-headline" text-document-smoke-wire-headline
+   "time-series-smoke-wire-headline" time-series-smoke-wire-headline
+   "nested-config-smoke-wire-headline-cold-and-resync" nested-config-smoke-wire-headline-cold-and-resync
+   "nested-config-smoke-wire-headline-stream" nested-config-smoke-wire-headline-stream
+   "payload-must-be-a-positive-integer" payload-must-be-a-positive-integer
    "dedup-wins-on-the-edge-fixtures" dedup-wins-on-the-edge-fixtures
    "storage-measures-every-fixture-on-every-backend" storage-measures-every-fixture-on-every-backend
    "storage-on-the-file-store" storage-on-the-file-store

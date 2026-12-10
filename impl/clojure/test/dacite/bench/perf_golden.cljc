@@ -263,6 +263,7 @@
    :raw-bytes 66,
    :resp-bytes 114,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 114} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 2102},
   :cold-changed
@@ -275,6 +276,7 @@
    :raw-bytes 69,
    :resp-bytes 117,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 117} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 2305},
   :entries 16,
@@ -295,6 +297,7 @@
    :raw-bytes 12,
    :resp-bytes 117,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 117} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 754},
   :saved-bp 0,
@@ -309,6 +312,7 @@
    :raw-bytes 6012,
    :resp-bytes 6653,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 6653} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 6746},
   :cold-changed
@@ -321,6 +325,7 @@
    :raw-bytes 6012,
    :resp-bytes 6653,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 6653} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 6746},
   :entries 5,
@@ -341,6 +346,7 @@
    :raw-bytes 6,
    :resp-bytes 4653,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 4653} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 4536},
   :saved-bp 2904,
@@ -357,6 +363,7 @@
    :raw-bytes 356,
    :resp-bytes 418,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 418} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 8216},
   :cold-changed
@@ -369,6 +376,7 @@
    :raw-bytes 356,
    :resp-bytes 418,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 418} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 8469},
   :entries 59,
@@ -389,6 +397,7 @@
    :raw-bytes 9,
    :resp-bytes 418,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 418} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 1184},
   :saved-bp 0,
@@ -406,6 +415,7 @@
    :raw-bytes 18,
    :resp-bytes 836,
    :resp-msgs 2,
+   :op-messages [{:messages [{:from :client, :bytes 173} {:from :responder, :bytes 418} {:from :client, :bytes 60}], :raw-bytes 9} {:messages [{:from :client, :bytes 173} {:from :responder, :bytes 418} {:from :client, :bytes 60}], :raw-bytes 9}],
    :stored-bytes 2368}}
  {:cold
   {:bytes 568,
@@ -417,6 +427,7 @@
    :raw-bytes 287,
    :resp-bytes 335,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 335} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 1022},
   :cold-changed
@@ -429,6 +440,7 @@
    :raw-bytes 287,
    :resp-bytes 335,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 335} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 1022},
   :entries 5,
@@ -449,6 +461,7 @@
    :raw-bytes 66,
    :resp-bytes 335,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 335} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 650},
   :saved-bp 0,
@@ -466,6 +479,7 @@
    :raw-bytes 144,
    :resp-bytes 670,
    :resp-msgs 2,
+   :op-messages [{:messages [{:from :client, :bytes 173} {:from :responder, :bytes 335} {:from :client, :bytes 60}], :raw-bytes 78} {:messages [{:from :client, :bytes 173} {:from :responder, :bytes 335} {:from :client, :bytes 60}], :raw-bytes 66}],
    :stored-bytes 1168}}
  {:cold
   {:bytes 517,
@@ -477,6 +491,7 @@
    :raw-bytes 231,
    :resp-bytes 284,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 284} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 4818},
   :cold-changed
@@ -489,6 +504,7 @@
    :raw-bytes 231,
    :resp-bytes 284,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 284} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 4818},
   :entries 34,
@@ -509,6 +525,7 @@
    :raw-bytes 9,
    :resp-bytes 284,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 284} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 1354},
   :saved-bp 0,
@@ -526,6 +543,7 @@
    :raw-bytes 18,
    :resp-bytes 568,
    :resp-msgs 2,
+   :op-messages [{:messages [{:from :client, :bytes 173} {:from :responder, :bytes 284} {:from :client, :bytes 60}], :raw-bytes 9} {:messages [{:from :client, :bytes 173} {:from :responder, :bytes 284} {:from :client, :bytes 60}], :raw-bytes 9}],
    :stored-bytes 1969}}
  {:cold
   {:bytes 1106,
@@ -537,6 +555,7 @@
    :raw-bytes 770,
    :resp-bytes 873,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 873} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 22470},
   :cold-changed
@@ -549,6 +568,7 @@
    :raw-bytes 770,
    :resp-bytes 873,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 873} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 22470},
   :entries 160,
@@ -569,6 +589,7 @@
    :raw-bytes 9,
    :resp-bytes 873,
    :resp-msgs 1,
+   :messages [{:from :client, :bytes 173} {:from :responder, :bytes 873} {:from :client, :bytes 60}],
    :sim-ms 50,
    :stored-bytes 1607},
   :saved-bp 0,
@@ -586,4 +607,5 @@
    :raw-bytes 44,
    :resp-bytes 1746,
    :resp-msgs 2,
+   :op-messages [{:messages [{:from :client, :bytes 173} {:from :responder, :bytes 873} {:from :client, :bytes 60}], :raw-bytes 12} {:messages [{:from :client, :bytes 173} {:from :responder, :bytes 873} {:from :client, :bytes 60}], :raw-bytes 32}],
    :stored-bytes 3404}}])

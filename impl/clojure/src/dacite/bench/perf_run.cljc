@@ -133,26 +133,34 @@
 
 (defn headline-table
   "The headline (`perf/headline-rows`): per target fixture, the cold ovh% and
-   the bytes per edit (mean / max). Wire adds packets per edit
-   (ceil(bytes / payload), `payload` bytes per packet) for Dacite and for raw,
-   side by side, mean / max."
+   the bytes per edit (mean / max). Wire adds real packets per sync, counted
+   per message (each message rounded up to whole packets of `payload` bytes,
+   summed per sync): the total per sync and the data message's packets, for
+   Dacite and for raw, mean / max."
   ([kind headline] (headline-table kind headline perf/default-payload))
   ([kind headline payload]
    (let [wire? (= kind :wire)
          header (cond-> ["fixture" "cold ovh%" "bytes/edit mean / max"]
-                  wire? (into [(str "packets/edit mean / max (" (fmt-int payload) " B)")
-                               "raw packets/edit mean / max"]))
+                  wire? (into [(str "Dacite packets/sync mean / max (" (fmt-int payload) " B)")
+                               "Dacite data-msg packets mean / max"
+                               "raw packets/sync mean / max"
+                               "raw data-msg packets mean / max"]))
          rows (for [h headline]
                 (cond-> [(:fixture h) (fmt-bp (:cold-ovh-bp h))
                          (fmt-pair (:bytes-per-edit h) (:max-bytes-per-edit h))]
-                  wire? (conj (fmt-pair (:packets-per-edit h) (:max-packets-per-edit h))
-                              (fmt-pair (:raw-packets-per-edit h) (:raw-max-packets-per-edit h)))))]
+                  wire? (conj (fmt-pair (:packets-per-sync h) (:max-packets-per-sync h))
+                              (fmt-pair (:data-packets-per-sync h) (:max-data-packets-per-sync h))
+                              (fmt-pair (:raw-packets-per-sync h) (:raw-max-packets-per-sync h))
+                              (fmt-pair (:raw-data-packets-per-sync h) (:raw-max-data-packets-per-sync h)))))]
      (str (table header rows 1)
           "\nPer fixture: the overhead of its cold send, and the bytes per edit (mean and max across its "
           (if wire? "re-sync" "edit") " and its stream)."
           (when wire?
-            (str " Packets per edit = ceil(bytes per edit / " (fmt-int payload)
-                 " B), for Dacite and for raw. Target: a single-value edit fits in one packet."))
+            (str " Packets are counted per message: each wire message of a sync is rounded up to whole"
+                 " packets of " (fmt-int payload) " B, and the packets are summed per sync (packets/sync);"
+                 " data-msg packets counts only the data messages (those the responder sends)."
+                 " Raw is one data message of the edit's novel bytes, so its two counts are equal."
+                 " Target: a single-value edit fits in one packet."))
           " Edge fixtures excluded."))))
 
 ;; -----------------------------------------------------------------------------
@@ -218,6 +226,18 @@
 ;; -----------------------------------------------------------------------------
 ;; Entry point
 
+(defn payload-arg
+  "The packet payload of `--payload BYTES`: a positive integer. Throws a clear
+   error for a missing, non-numeric, zero or negative value (the packet count
+   divides by the payload)."
+  [v]
+  (let [n (when (and (string? v) (re-matches #"[+-]?\d+" v)) (parse-long v))]
+    (if (and n (pos? n))
+      n
+      (throw (ex-info (str "--payload needs a positive integer number of bytes, got "
+                           (if (nil? v) "nothing" (pr-str v)))
+                      {:arg "--payload" :value v})))))
+
 (defn parse-args
   "`{:what :all :scale :full :only [] :out nil :save? true}` from command-line args."
   [args]
@@ -231,7 +251,7 @@
           "--only" (recur (assoc m :only (str/split (first more) #",")) (next more))
           "--out" (recur (assoc m :out (first more)) (next more))
           "--no-save" (recur (assoc m :save? false) more)
-          "--payload" (recur (assoc m :payload (parse-long (first more))) (next more))
+          "--payload" (recur (assoc m :payload (payload-arg (first more))) (next more))
           "--" (recur m more)
           ("storage" "wire" "all") (recur (assoc m :what (keyword a)) more)
           (throw (ex-info (str "unknown argument: " a) {:arg a})))))))

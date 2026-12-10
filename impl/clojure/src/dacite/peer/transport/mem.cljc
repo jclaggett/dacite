@@ -139,7 +139,8 @@
                               (update-in [:chans name side :buffered] + n)
                               (update-in [:stats :messages] inc)
                               (update-in [:stats :bytes] + n)
-                              (update-in [:stats :largest] max n))))
+                              (update-in [:stats :largest] max n)
+                              (update-in [:stats :sent] (fnil conj []) [side n]))))
       (enqueue! pair [:msg side name bs])
       (auto! pair)
       nil))
@@ -219,7 +220,7 @@
    (let [pair (atom {:queue [] :busy? false :open? true :manual? (boolean manual?)
                      :max-message-size max-message-size
                      :sides {:a (fresh-side) :b (fresh-side)}
-                     :stats {:messages 0 :bytes 0 :largest 0}
+                     :stats {:messages 0 :bytes 0 :largest 0 :sent []}
                      :chans {}})]
      [(->MemTransport pair :a) (->MemTransport pair :b)])))
 
@@ -241,6 +242,7 @@
 
 (defn stats
   "What has been sent on the connection, both directions: {:messages :bytes
-   :largest} (the largest message in bytes)."
+   :largest :sent} (the largest message in bytes; `:sent` lists every message
+   in order as `[side bytes]`, the side that sent it)."
   [conn]
   (:stats @(:pair conn)))
