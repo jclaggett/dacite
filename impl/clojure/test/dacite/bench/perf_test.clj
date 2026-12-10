@@ -110,11 +110,17 @@
 (deftest records-smoke-wire-headline
   (run-check "records-smoke-wire-headline"))
 
-(deftest text-document-smoke-wire-headline
-  (run-check "text-document-smoke-wire-headline"))
+(deftest text-document-smoke-wire-headline-cold-and-resync
+  (run-check "text-document-smoke-wire-headline-cold-and-resync"))
 
-(deftest time-series-smoke-wire-headline
-  (run-check "time-series-smoke-wire-headline"))
+(deftest text-document-smoke-wire-headline-stream
+  (run-check "text-document-smoke-wire-headline-stream"))
+
+(deftest time-series-smoke-wire-headline-cold-and-resync
+  (run-check "time-series-smoke-wire-headline-cold-and-resync"))
+
+(deftest time-series-smoke-wire-headline-stream
+  (run-check "time-series-smoke-wire-headline-stream"))
 
 (deftest nested-config-smoke-wire-headline-cold-and-resync
   (run-check "nested-config-smoke-wire-headline-cold-and-resync"))

@@ -560,8 +560,10 @@
           (str nm " smoke wire headline at " payload " B, as pinned")))))
 
 (defn records-smoke-wire-headline [_] (smoke-wire-headline "records" #{:cold :resync :stream}))
-(defn text-document-smoke-wire-headline [_] (smoke-wire-headline "text-document" #{:cold :resync :stream}))
-(defn time-series-smoke-wire-headline [_] (smoke-wire-headline "time-series" #{:cold :resync :stream}))
+(defn text-document-smoke-wire-headline-cold-and-resync [_] (smoke-wire-headline "text-document" #{:cold :resync}))
+(defn text-document-smoke-wire-headline-stream [_] (smoke-wire-headline "text-document" #{:stream}))
+(defn time-series-smoke-wire-headline-cold-and-resync [_] (smoke-wire-headline "time-series" #{:cold :resync}))
+(defn time-series-smoke-wire-headline-stream [_] (smoke-wire-headline "time-series" #{:stream}))
 (defn nested-config-smoke-wire-headline-cold-and-resync [_] (smoke-wire-headline "nested-config" #{:cold :resync}))
 (defn nested-config-smoke-wire-headline-stream [_] (smoke-wire-headline "nested-config" #{:stream}))
 
@@ -796,8 +798,10 @@
    "nested-config-stream-operation-2" nested-config-stream-operation-2
    "headline-is-cold-overhead-and-bytes-per-edit" headline-is-cold-overhead-and-bytes-per-edit
    "records-smoke-wire-headline" records-smoke-wire-headline
-   "text-document-smoke-wire-headline" text-document-smoke-wire-headline
-   "time-series-smoke-wire-headline" time-series-smoke-wire-headline
+   "text-document-smoke-wire-headline-cold-and-resync" text-document-smoke-wire-headline-cold-and-resync
+   "text-document-smoke-wire-headline-stream" text-document-smoke-wire-headline-stream
+   "time-series-smoke-wire-headline-cold-and-resync" time-series-smoke-wire-headline-cold-and-resync
+   "time-series-smoke-wire-headline-stream" time-series-smoke-wire-headline-stream
    "nested-config-smoke-wire-headline-cold-and-resync" nested-config-smoke-wire-headline-cold-and-resync
    "nested-config-smoke-wire-headline-stream" nested-config-smoke-wire-headline-stream
    "payload-must-be-a-positive-integer" payload-must-be-a-positive-integer
