@@ -607,13 +607,26 @@
   [st]
   (reduce + 0 (map bytes/wire-bytes (vals @(:data st)))))
 
+(defn- responder-side
+  "The side of the in-memory connection that the responder of `net` sends from."
+  [{:keys [ca]}]
+  (:side ca))
+
+(defn- message-log
+  "The messages of one transfer, in order, as `{:from :responder | :client
+   :bytes n}`, from the transport's `:sent` entries `[side bytes]` of that
+   transfer (`responder`: the responder's side)."
+  [sent responder]
+  (mapv (fn [[side n]] {:from (if (= side responder) :responder :client) :bytes n}) sent))
+
 (defn- transfer!
   "Ask for `root` on the client of `net` and run, in 50 ms simulated steps, until
    it is done (at most `limit` steps). Returns the changes in the counters:
    `{:msgs :bytes :resp-msgs :resp-bytes :entries :stored-bytes :ms :sim-ms
    :done?}`; `:stored-bytes` is what the client's store grew by (wire-v1 size)."
-  [{:keys [clock ca r c resp dst]} root]
+  [{:keys [clock ca r c resp dst] :as net} root]
   (let [before-wire (mem/stats ca)
+        before-sent (count (:sent before-wire))
         before-resp @resp
         before-n (:entries (store/await (store/local-stats dst)))
         before-stored (store-wire-bytes dst)
@@ -637,7 +650,8 @@
      :stored-bytes (- (store-wire-bytes dst) before-stored)
      :ms ms
      :sim-ms (- @clock sim0)
-     :done? (client/done? c root)}))
+     :done? (client/done? c root)
+     :messages (message-log (subvec (vec (:sent wire)) before-sent) (responder-side net))}))
 
 (defn cold-read
   "One cold read of plain data `x` into an empty client: the transfer's
@@ -667,7 +681,8 @@
         (let [x' (next-version src x op)]
           (recur (next ops) x' (conj out (assoc (transfer! net (v/hash x')) :raw-bytes (:raw-novel op)))))
         (assoc (stream-totals out [:msgs :bytes :resp-msgs :resp-bytes :entries :stored-bytes :ms])
-               :done? (every? :done? out))))))
+               :done? (every? :done? out)
+               :op-messages (mapv #(select-keys % [:messages :raw-bytes]) out))))))
 
 (defn wire-row
   "The wire measures of fixture `fx` (`h`: the run's handshake floor)."
@@ -790,7 +805,61 @@
    measures `steps` (`wire-stream-op`)."
   [steps]
   (assoc (stream-totals steps [:msgs :bytes :resp-msgs :resp-bytes :entries :stored-bytes :ms])
-         :done? (every? :done? steps)))
+         :done? (every? :done? steps)
+         :op-messages (mapv #(select-keys % [:messages :raw-bytes]) steps)))
+
+(defn wire-headline-smoke-row
+  "Smoke-scale wire row of realistic fixture `nm` for the headline check, as
+   `{:fixture :cold :resync :stream}`: the cold read into an empty client and
+   then the re-sync to the changed value (one scattered edit) on one
+   connection; the stream (a sync after every operation) on a second
+   connection whose client store already holds the value (its entries are
+   copied in, as in `wire-stream-op`), so the value is not read cold again.
+   `parts` selects the parts to measure (default all three). `stream-ops`, a
+   set of operation indexes, keeps only those operations of the stream (nil:
+   all); the client's store then already holds the version before the first
+   of them, so the operations before it are not synced. The stream carries
+   `:op-messages`, the messages of each kept operation. For the
+   realistic fixtures the parts equal those of `wire-row`, so the headline of
+   this row is the headline `wire-rows` prints for the fixture."
+  ([nm] (wire-headline-smoke-row nm #{:cold :resync :stream}))
+  ([nm parts] (wire-headline-smoke-row nm parts nil))
+  ([nm parts stream-ops]
+  (let [fx (first (filter #(= nm (:name %)) (fixtures :smoke)))
+        src (store/mem-store)
+        plain ((:plain fx))
+        xv (->value src plain)
+        x (v/hash xv)
+        plain' ((:plain-changed fx))
+        x' (v/hash (->value src plain'))
+        phase (fn [m raw-bytes] (assoc m :raw-bytes raw-bytes
+                                       :excess (raw/excess (:bytes m) raw-bytes)
+                                       :ovh-bp (raw/ovh-bp (:bytes m) raw-bytes)))
+        dst (store/mem-store)
+        _ (when (and (not (:cold parts)) (:resync parts)) (copy-entries! src dst x))
+        net (peer-net src dst)
+        cold (when (:cold parts) (phase (transfer! net x) (raw/raw-size plain)))
+        resync (when (:resync parts) (phase (transfer! net x') (raw/novel-size plain plain')))
+        all-ops ((:stream fx))
+        start (if (seq stream-ops) (apply min stream-ops) 0)
+        held (if (zero? start) xv (->value src (:plain (nth all-ops (dec start)))))
+        sdst (store/mem-store)
+        _ (copy-entries! src sdst (v/hash held))
+        snet (peer-net src sdst)
+        steps (loop [i start cur held out []]
+                (if (or (not (:stream parts)) (= i (count all-ops)))
+                  out
+                  (let [op (nth all-ops i)
+                        nxt (next-version src cur op)
+                        m (transfer! snet (v/hash nxt))]
+                    (recur (inc i) nxt
+                           (if (or (nil? stream-ops) (contains? stream-ops i))
+                             (conj out (assoc m :raw-bytes (:raw-novel op)))
+                             out)))))]
+    (cond-> {:fixture nm}
+      cold (assoc :cold cold)
+      resync (assoc :resync resync)
+      (:stream parts) (assoc :stream (stream-sum steps))))))
 
 (defn wire-rows
   "Wire rows for the fixtures of `scale` (those matching `only`). Every row
@@ -817,8 +886,12 @@
   1200)
 
 (defn packets
-  "Packets needed for `bytes` at `payload` bytes per packet: ceil(bytes / payload)."
+  "Packets needed for `bytes` at `payload` bytes per packet: ceil(bytes / payload).
+   `payload` must be a positive integer."
   [bytes payload]
+  (when-not (and (integer? payload) (pos? payload))
+    (throw (ex-info (str "payload must be a positive integer number of bytes, got " (pr-str payload))
+                    {:payload payload})))
   (quot (+ bytes (dec payload)) payload))
 
 (defn- edit-measures
@@ -846,7 +919,65 @@
                            rows))]
     (if (= kind :storage) row (:cold row))))
 
+(defn message-packets
+  "Real packets of one wire message of `bytes` at `payload` bytes per packet:
+   the message rounded up to whole packets, ceil(bytes / payload)."
+  [bytes payload]
+  (packets bytes payload))
+
+(defn sync-packets
+  "Real packets of one sync (Jonathan's decision: per message), from its
+   messages `msgs` (`{:from :responder | :client :bytes}`): each message
+   rounded up to whole packets and summed. `{:packets :data-packets}`: every
+   message of the sync, both directions, and the data messages (those the
+   responder sends, which carry the items)."
+  [msgs payload]
+  {:packets (reduce + 0 (map #(message-packets (:bytes %) payload) msgs))
+   :data-packets (reduce + 0 (map #(message-packets (:bytes %) payload)
+                                  (filter #(= :responder (:from %)) msgs)))})
+
+(defn- wire-edits
+  "The edits of fixture `fixture` in wire `rows`, one entry per sync: its
+   re-sync, then each operation of its stream. Each entry is `{:messages
+   :raw-bytes}`: the messages of the sync and the raw bytes of what the edit
+   made novel."
+  [rows fixture]
+  (vec (for [row rows
+             :when (= fixture (:fixture row))
+             k [:resync :stream]
+             :let [m (get row k)]
+             :when m
+             e (if (= k :stream)
+                 (:op-messages m)
+                 [(select-keys m [:messages :raw-bytes])])]
+         e)))
+
 (defn- round-div [a b] (quot (+ (* 2 a) b) (* 2 b)))
+
+(defn- packet-headline
+  "The packet columns of a wire headline row, from the fixture's edits (one
+   per sync, `wire-edits`) at `payload` bytes per packet: for Dacite,
+   `:packets-per-sync` / `:max-packets-per-sync` (every message of the sync,
+   each rounded up to whole packets and summed) and `:data-packets-per-sync` /
+   `:max-data-packets-per-sync` (the data messages, those the responder
+   sends); for raw, `:raw-packets-per-sync` / `:raw-max-packets-per-sync`.
+   Raw is one data message of the edit's novel bytes, so its total per sync
+   and its data message are the same count, ceil(novel raw bytes / payload).
+   Means are over the edits (sum / edits, rounded half up)."
+  [edits payload]
+  (let [n (count edits)
+        d (mapv #(sync-packets (:messages %) payload) edits)
+        r (mapv #(packets (:raw-bytes %) payload) edits)
+        mean (fn [xs] (when (pos? n) (round-div (reduce + 0 xs) n)))
+        mx (fn [xs] (when (seq xs) (apply max xs)))]
+    {:packets-per-sync (mean (map :packets d))
+     :max-packets-per-sync (mx (map :packets d))
+     :data-packets-per-sync (mean (map :data-packets d))
+     :max-data-packets-per-sync (mx (map :data-packets d))
+     :raw-packets-per-sync (mean r)
+     :raw-max-packets-per-sync (mx r)
+     :raw-data-packets-per-sync (mean r)
+     :raw-max-data-packets-per-sync (mx r)}))
 
 (defn headline-rows
   "The headline (Jonathan's P2-1 decision): for each fixture of `rows`
@@ -854,10 +985,9 @@
    `:cold-ovh-bp`, the overhead of its cold send; `:bytes-per-edit` and
    `:max-bytes-per-edit`, the mean (total bytes / total edits, rounded half up)
    and the largest bytes per edit across its edit (storage) or re-sync (wire)
-   and its stream. Wire rows also carry packets per edit at `payload` bytes
-   per packet (`packets`): `:packets-per-edit` and `:max-packets-per-edit` for
-   Dacite, `:raw-packets-per-edit` and `:raw-max-packets-per-edit` for raw
-   (`:raw-bytes-per-edit`, `:raw-max-bytes-per-edit`)."
+   and its stream. Wire rows also carry `:raw-bytes-per-edit` and
+   `:raw-max-bytes-per-edit`, and real packets per sync at `payload` bytes per
+   packet, counted per message (`packet-headline`)."
   ([kind rows] (headline-rows kind rows default-payload))
   ([kind rows payload]
    (vec (for [fixture (distinct (map :fixture rows))
@@ -873,13 +1003,10 @@
                    :bytes-per-edit (mean :bytes)
                    :max-bytes-per-edit (mx :max-bytes)}
             (= kind :wire)
-            (assoc :payload payload
-                   :raw-bytes-per-edit (mean :raw-bytes)
-                   :raw-max-bytes-per-edit (mx :max-raw-bytes)
-                   :packets-per-edit (some-> (mean :bytes) (packets payload))
-                   :max-packets-per-edit (some-> (mx :max-bytes) (packets payload))
-                   :raw-packets-per-edit (some-> (mean :raw-bytes) (packets payload))
-                   :raw-max-packets-per-edit (some-> (mx :max-raw-bytes) (packets payload))))))))
+            (-> (assoc :payload payload
+                       :raw-bytes-per-edit (mean :raw-bytes)
+                       :raw-max-bytes-per-edit (mx :max-raw-bytes))
+                (merge (packet-headline (wire-edits rows fixture) payload))))))))
 
 (defn parity-rows
   "The smoke rows the parity check pins (`dacite.bench.perf-golden`):
