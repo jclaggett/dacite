@@ -131,6 +131,16 @@
 
 (defn- fmt-pair [a b] (str (fmt-int a) " / " (fmt-int b)))
 
+(defn- fmt-tenths
+  "`x10`, an integer number of tenths, with one decimal: 37 -> \"3.7\"."
+  [x10]
+  (if (nil? x10) "-" (str (quot x10 10) "." (mod x10 10))))
+
+(defn- fmt-mean-max
+  "A mean in tenths (one decimal) and a whole maximum: \"3.7 / 5\"."
+  [x10 mx]
+  (str (fmt-tenths x10) " / " (fmt-int mx)))
+
 (defn headline-table
   "The headline (`perf/headline-rows`): per target fixture, the cold ovh% and
    the bytes per edit (mean / max). Wire adds real packets per sync, counted
@@ -148,10 +158,10 @@
          rows (for [h headline]
                 (cond-> [(:fixture h) (fmt-bp (:cold-ovh-bp h))
                          (fmt-pair (:bytes-per-edit h) (:max-bytes-per-edit h))]
-                  wire? (conj (fmt-pair (:packets-per-sync h) (:max-packets-per-sync h))
-                              (fmt-pair (:data-packets-per-sync h) (:max-data-packets-per-sync h))
-                              (fmt-pair (:raw-packets-per-sync h) (:raw-max-packets-per-sync h))
-                              (fmt-pair (:raw-data-packets-per-sync h) (:raw-max-data-packets-per-sync h)))))]
+                  wire? (conj (fmt-mean-max (:packets-per-sync-x10 h) (:max-packets-per-sync h))
+                              (fmt-mean-max (:data-packets-per-sync-x10 h) (:max-data-packets-per-sync h))
+                              (fmt-mean-max (:raw-packets-per-sync-x10 h) (:raw-max-packets-per-sync h))
+                              (fmt-mean-max (:raw-data-packets-per-sync-x10 h) (:raw-max-data-packets-per-sync h)))))]
      (str (table header rows 1)
           "\nPer fixture: the overhead of its cold send, and the bytes per edit (mean and max across its "
           (if wire? "re-sync" "edit") " and its stream)."

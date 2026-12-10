@@ -512,36 +512,38 @@
     (is (= [{:fixture "b" :cold-ovh-bp 2000 :bytes-per-edit 1260 :max-bytes-per-edit 1400
              :payload 1200
              :raw-bytes-per-edit 1 :raw-max-bytes-per-edit 1
-             :packets-per-sync 4 :max-packets-per-sync 5
-             :data-packets-per-sync 2 :max-data-packets-per-sync 3
-             :raw-packets-per-sync 1 :raw-max-packets-per-sync 1
-             :raw-data-packets-per-sync 1 :raw-max-data-packets-per-sync 1}]
+             :packets-per-sync-x10 37 :max-packets-per-sync 5
+             :data-packets-per-sync-x10 17 :max-data-packets-per-sync 3
+             :raw-packets-per-sync-x10 10 :raw-max-packets-per-sync 1
+             :raw-data-packets-per-sync-x10 10 :raw-max-data-packets-per-sync 1}]
            (perf/headline-rows :wire wire))
         "wire: cold overhead; bytes per edit over the re-sync and the stream; real packets per message at 1,200 B")
-    (is (= [5 3] ((juxt :packets-per-sync :data-packets-per-sync) (first (perf/headline-rows :wire wire 600))))
+    (is (= [50 30] ((juxt :packets-per-sync-x10 :data-packets-per-sync-x10) (first (perf/headline-rows :wire wire 600))))
         "the payload is configurable: at 600 B the data messages take 2, 2 and 5 packets")
     (is (= [0 1 2 3] (mapv #(perf/packets % 1200) [0 1200 1201 2401])) "packets = ceil(bytes / payload)")
     (is (every? #(str/includes? (run/headline-table :wire (perf/headline-rows :wire wire)) %)
                 ["Dacite packets/sync" "Dacite data-msg packets" "raw packets/sync" "raw data-msg packets"])
-        "the wire headline prints the four packet columns")))
+        "the wire headline prints the four packet columns")
+    (is (str/includes? (run/headline-table :wire (perf/headline-rows :wire wire)) "3.7 / 5")
+        "packet means are printed with one decimal")))
 
 (def ^:private headline-ks
   [:cold-ovh-bp :bytes-per-edit :max-bytes-per-edit
-   :packets-per-sync :max-packets-per-sync :data-packets-per-sync :max-data-packets-per-sync
-   :raw-packets-per-sync :raw-max-packets-per-sync
-   :raw-data-packets-per-sync :raw-max-data-packets-per-sync])
+   :packets-per-sync-x10 :max-packets-per-sync :data-packets-per-sync-x10 :max-data-packets-per-sync
+   :raw-packets-per-sync-x10 :raw-max-packets-per-sync
+   :raw-data-packets-per-sync-x10 :raw-max-data-packets-per-sync])
 
 (def ^:private smoke-headline-pinned
   "The smoke wire headline of the realistic fixtures, as the values of
    `headline-ks`, at the default payload (1,200 B) and at 300 B."
-  {["records" 1200] [8287 651 651 3 3 1 1 1 1 1 1]
-   ["records" 300] [8287 651 651 4 4 2 2 1 1 1 1]
-   ["text-document" 1200] [9791 568 568 3 3 1 1 1 1 1 1]
-   ["text-document" 300] [9791 568 568 4 4 2 2 1 1 1 1]
-   ["time-series" 1200] [12381 517 517 3 3 1 1 1 1 1 1]
-   ["time-series" 300] [12381 517 517 3 3 1 1 1 1 1 1]
-   ["nested-config" 1200] [4364 1106 1106 3 3 1 1 1 1 1 1]
-   ["nested-config" 300] [4364 1106 1106 5 5 3 3 1 1 1 1]})
+  {["records" 1200] [8287 651 651 30 3 10 1 10 1 10 1]
+   ["records" 300] [8287 651 651 40 4 20 2 10 1 10 1]
+   ["text-document" 1200] [9791 568 568 30 3 10 1 10 1 10 1]
+   ["text-document" 300] [9791 568 568 40 4 20 2 10 1 10 1]
+   ["time-series" 1200] [12381 517 517 30 3 10 1 10 1 10 1]
+   ["time-series" 300] [12381 517 517 30 3 10 1 10 1 10 1]
+   ["nested-config" 1200] [4364 1106 1106 30 3 10 1 10 1 10 1]
+   ["nested-config" 300] [4364 1106 1106 50 5 30 3 10 1 10 1]})
 
 (defn- smoke-wire-headline
   "Run the real wire headline path (`perf/headline-rows` on measured wire rows)
