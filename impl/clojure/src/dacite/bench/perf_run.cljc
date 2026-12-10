@@ -156,11 +156,12 @@
           "\nPer fixture: the overhead of its cold send, and the bytes per edit (mean and max across its "
           (if wire? "re-sync" "edit") " and its stream)."
           (when wire?
-            (str " Packets are counted per message: each wire message of a sync is rounded up to whole"
-                 " packets of " (fmt-int payload) " B, and the packets are summed per sync (packets/sync);"
-                 " data-msg packets counts only the data messages (those the responder sends)."
+            (str " Packets are counted per message: each wire message of an edit sync (re-sync or stream op)"
+                 " is rounded up to whole packets of " (fmt-int payload) " B, and the packets are summed per"
+                 " sync (packets/sync, request + data + ack: informational only); data-msg packets counts"
+                 " only the data messages (those the responder sends)."
                  " Raw is one data message of the edit's novel bytes, so its two counts are equal."
-                 " Target: a single-value edit fits in one packet."))
+                 " Target: a single-value edit fits in one packet, measured on data-msg packets."))
           " Edge fixtures excluded."))))
 
 ;; -----------------------------------------------------------------------------
