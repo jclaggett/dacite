@@ -645,6 +645,28 @@ Do **not** start these until a real app would actually use one of them.
   WASM module (Rust or Zig) can be swapped in and shared by the nbb and
   browser peers.
 
+**Future topics (no implementation now):**
+
+- **Remote operations (higher layer).** Idea: sync an edit by sending the
+  operation (for example assoc at path p, value v) instead of the rewritten
+  nodes. The receiver applies it to the old version it already holds and
+  checks the result against the claimed new root hash, so the cost follows
+  the size of the change rather than the depth of the tree. Motivation: an
+  edit deep in a nested value resends every node on its path, whatever the
+  leaf size (the #95–#97 benchmarks show nested-config and other realistic
+  edits take several packets for a one-value change). Related topics:
+  1. Operations as Dacite values.
+  2. RPC.
+  3. Describing values functionally, such as infinite sequences.
+  4. A grammar for operations.
+
+  Out of scope for the core and wire layers. Nothing to implement now.
+
+**Decision:**
+
+- **Leaf page size stays at 4 KiB.** Jonathan accepts the tradeoff, because
+  large-value transfer overhead is good.
+
 **Not needed (eliminated by dedicated stores):**
 
 - [x] ~~Proof of Possession~~
