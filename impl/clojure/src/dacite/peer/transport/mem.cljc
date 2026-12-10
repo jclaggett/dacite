@@ -20,7 +20,9 @@
      fill a channel and drain it, as it would a data channel's `bufferedAmount`.
 
    Options: `:max-message-size` (default 65536, what libdatachannel offers; a
-   test sets 8192 to make the clamp matter) and `:manual?`.
+   test sets 8192 to make the clamp matter), `:manual?`, and `:log-sent?`
+   (default false: `:sent` in `stats` stays empty; true: it lists every message,
+   so only a short-lived connection such as a bench run should turn it on).
 
    One thread at a time delivers (an atomic claim), so handlers never run
    concurrently for one connection."
@@ -140,7 +142,8 @@
                               (update-in [:stats :messages] inc)
                               (update-in [:stats :bytes] + n)
                               (update-in [:stats :largest] max n)
-                              (update-in [:stats :sent] (fnil conj []) [side n]))))
+                              (cond-> (:log-sent? s)
+                                (update-in [:stats :sent] (fnil conj []) [side n])))))
       (enqueue! pair [:msg side name bs])
       (auto! pair)
       nil))
@@ -216,8 +219,9 @@
   "Two connected ends `[a b]` of one in-memory connection (see the namespace doc
    for the options)."
   ([] (connect nil))
-  ([{:keys [max-message-size manual?] :or {max-message-size default-max-message-size}}]
+  ([{:keys [max-message-size manual? log-sent?] :or {max-message-size default-max-message-size}}]
    (let [pair (atom {:queue [] :busy? false :open? true :manual? (boolean manual?)
+                     :log-sent? (boolean log-sent?)
                      :max-message-size max-message-size
                      :sides {:a (fresh-side) :b (fresh-side)}
                      :stats {:messages 0 :bytes 0 :largest 0 :sent []}
@@ -243,6 +247,7 @@
 (defn stats
   "What has been sent on the connection, both directions: {:messages :bytes
    :largest :sent} (the largest message in bytes; `:sent` lists every message
-   in order as `[side bytes]`, the side that sent it)."
+   in order as `[side bytes]`, the side that sent it, when the connection was
+   made with `:log-sent? true`)."
   [conn]
   (:stats @(:pair conn)))

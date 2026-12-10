@@ -587,7 +587,7 @@
   [src dst]
   (let [clock (atom 0)
         resp (atom {:msgs 0 :bytes 0})
-        [ca cb] (mem/connect {})
+        [ca cb] (mem/connect {:log-sent? true})
         rl (link/links)
         cl (link/links)
         ropts (link/responder-opts rl)
