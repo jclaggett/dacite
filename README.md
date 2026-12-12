@@ -6,6 +6,27 @@
 
 Dacite lets applications work with **immutable Values** functionally while **Stores** hold and transmit data efficiently. Values give you structural sharing and lazy access; stores give you content-addressed persistence, caching, and sync.
 
+## Why Dacite
+
+Dacite is a **substrate for building networked applications**: immutable,
+content-addressed values with persistence and sharing built in.
+
+**The "base" in database is the problem.** A traditional database pins data to
+a location, so an application needs layers of queries, APIs, serialization,
+and error handling to lift that data into its own logic.
+
+Dacite's two big wins:
+
+- **Native structured data.** A Dacite value is a map, vector, set, string, or
+  scalar that you read and update directly. There is no query or ORM layer
+  between your code and the value.
+- **A store transportation layer.** Communication is a content-addressed store:
+  a peer sends the nodes the other side does not have yet, and unchanged
+  subtrees are not sent again.
+
+The result: much of the plumbing and networking code of a networked application
+goes away, and mostly the core logic remains.
+
 ## Features
 
 - **Structural sharing** — unchanged data shares identity across versions
