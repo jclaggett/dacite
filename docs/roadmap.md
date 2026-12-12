@@ -54,7 +54,7 @@ claim-proving apps are shipped. The book is inverted for app authors. The
 library CLI and browser reader (`/app/library/`) live in
 `dacite.examples.library`. Storage chunking is the **default** for
 `s/file` and `s/lmdb` (pack-literal flush on root commit). Sequences are
-~1,024-byte literal pages, and a `u8` run payload is a copied byte buffer.
+~4 KiB literal pages, and a `u8` run payload is a copied byte buffer.
 
 `s/mem`, `s/file`, and `s/lmdb` are JVM or nbb. In compiled ClojureScript
 those constructors throw. The todo, explorer, and library pages still
@@ -236,7 +236,7 @@ off this list. Authorization and sharing chapters remain archived; see
 
 **Value model:** store-aware values; constructors persist into a bound
 store. Maps and sets are HAMTs. Sequences are finger trees. `ft/deep` is
-three hashes. `ft/digit` and `ft/node` are ~1,024-byte literal pages
+three hashes. `ft/digit` and `ft/node` are ~4 KiB literal pages
 (`run` / `repeat` / nested lits / `ref`). A child that is already a page
 is a hash. Collection hashes are `digest(fuse(type, elements_fuse))` of the logical
 leaves, so the hash does not depend on page width. A `u8` run of length
@@ -244,7 +244,7 @@ leaves, so the hash does not depend on page width. A `u8` run of length
 byte stays a `u8` scalar. Measure fuses the 256 `u8` scalar hashes in
 place.
 
-**Transport:** leaf-chunking packs, soft budget **1024**, pack-filled
+**Transport:** leaf-chunking packs, soft budget **4096**, pack-filled
 `GET /node/{hex}` (no query opt-outs), write novelty `:created` /
 `:exists`. Write-back flush uses the same Layer 1 literals as GET.
 `pack-under` with budget **0** is a single item. Durable pages are the
@@ -339,7 +339,7 @@ emergencies. Application code that reaches for it has found a hole in
 - [x] Scalars, strings, blobs, vectors, maps, sets
 - [x] Finger-tree and HAMT internal nodes with `child-hashes` for graph walks
 - [x] Implicit leaf singles (`ft/single` removed — see [ft-single-elision.md](design/ft-single-elision.md))
-- [x] `ft/digit` and `ft/node` are ~1,024-byte literal pages. `ft/deep`
+- [x] `ft/digit` and `ft/node` are ~4 KiB literal pages. `ft/deep`
       stays three hashes. See [dense-sequence-leaves.md](design/dense-sequence-leaves.md)
 - [x] A `u8` run payload is a copied byte buffer. See
       [boxed-u8-runs.md](design/boxed-u8-runs.md)
@@ -386,7 +386,8 @@ See [design/stores-phase-1.md](design/stores-phase-1.md) and
 
 ### Transport
 
-- [x] Leaf-chunking 2a–2f (budget **1024**) — [leaf-chunking.md](design/leaf-chunking.md)
+- [x] Leaf-chunking 2a–2f (soft budget **4096** since M1.1a; 1024 when
+      2a–2f shipped) — [leaf-chunking.md](design/leaf-chunking.md)
       Layer 1 gate is cached `size-bytes` + dry-run hash; sequence bodies use
       nested `run` / `repeat`; Layer 2 seals on **sent** (wire-v1) bytes
 - [x] Wire-v1 binary packs — [spec/wire-v1.md](spec/wire-v1.md)
@@ -662,10 +663,20 @@ Do **not** start these until a real app would actually use one of them.
 
   Out of scope for the core and wire layers. Nothing to implement now.
 
+  **The one-packet target for a single-value edit belongs to this future
+  remote-operations layer, not to the core and wire layers (Jonathan's
+  decision, Dec 11 2026): the single-edit overhead at the core/wire layer is
+  well understood.** See
+  [perf-baseline.md](design/perf-baseline.md#headline-cold-ovh-and-bytes-per-edit-per-fixture-one-jvm-run-each).
+
 **Decision:**
 
-- **Leaf page size stays at 4 KiB.** Jonathan accepts the tradeoff, because
-  large-value transfer overhead is good.
+- **Leaf page size stays at 4 KiB.** The tradeoff: a one-element edit adds
+  about twice the bytes it did at 1 KiB pages, while large-value transfer
+  overhead is low (about 3.7 times fewer pages than 1 KiB for a long string,
+  9-12% fewer total bytes). Jonathan accepts it, because large-value transfer
+  overhead is good. See
+  [leaf-chunking.md, 2g](design/leaf-chunking.md#2g-leaf-page-budget-4-kib-m11a-decided-by-jonathan-nov-2-2026).
 
 **Not needed (eliminated by dedicated stores):**
 

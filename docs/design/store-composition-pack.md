@@ -5,7 +5,7 @@
 (`dacite.store.rate-limit`); server inbound admit is
 `dacite.service.throttle`.
 
-**Related:** [leaf-chunking.md](leaf-chunking.md) (Layer 1/2 laws, budget 1024),
+**Related:** [leaf-chunking.md](leaf-chunking.md) (Layer 1/2 laws, budget 4096),
 [service.md](service.md) (HTTP), [stores-phase-2.md](stores-phase-2.md).
 
 ## Goal
@@ -124,7 +124,7 @@ Right:   cache → pack → rate-limit → remote   (limits send-chunk! / HTTP)
 
 ### Layer 2 (packing) — pure, already in `pack.cljc`
 
-- Soft budget default **1024** (2d)
+- Soft budget default **4096** (it was 1024, measured in 2d)
 - `pack-items`, `make-chunk`, `apply-chunk!`
 
 ### Transport boundary
@@ -335,4 +335,4 @@ do not. Empty bucket blocks until refill.
 
 Leaf-chunking laws, budgets, and encode/materialize stay in `pack.cljc`.
 This doc only changes **where** those functions are invoked (store middleware
-and service receive path), not the value model or default budget **1024**.
+and service receive path), not the value model or default budget **4096** (1024 when this was written).

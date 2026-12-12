@@ -357,7 +357,7 @@ levels means fewer network round trips — and that's the dominant cost.
 | `ft/deep` | Full tree | 3 (left, spine, right) |
 
 There is no `ft/single` adapter. A one-element sequence uses the **leaf
-value hash** as the tree root. Digits and nodes are pages of about 1,024
+value hash** as the tree root. Digits and nodes are pages of about 4,096
 payload bytes: a sequence literal of the direct children (`run` /
 `repeat` / nested value lits / `ref`). A hash is stored only for a child
 that does not fit. Discrimination: non-`ft/*` means implicit single;
@@ -365,7 +365,7 @@ that does not fit. Discrimination: non-`ft/*` means implicit single;
 collection node — never a bare `ft/deep` as a user value.
 
 Every structural node is stored in the content-addressed store as its own
-entry. A page is bounded by the 1,024-byte payload budget (32 hashes × 32
+entry. A page is bounded by the 4,096-byte payload budget (128 hashes × 32
 bytes when every child is a pointer), plus 144 bytes of measure metadata.
 
 ### The Measure Monoid

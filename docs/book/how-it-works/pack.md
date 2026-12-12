@@ -10,10 +10,10 @@ A **chunk** is a budgeted list of items. Each item is either:
 - **`:node`** — the stored cell, children fetched later
 
 Layer 1 (`encode-item`) prefers a literal when cached `size-bytes` is ≤
-the budget (default **1024**) and a dry-run hash matches. Sequence
+the budget (default **4096**) and a dry-run hash matches. Sequence
 bodies collapse contiguous same-type leaves to nested `run` / `repeat`.
 Layer 2 seals on **sent** bytes (wire-v1 by default). The item that
-crosses 1024 is kept (~2× possible). Budget **0** is a single item (the
+crosses 4096 is kept (~2× possible). Budget **0** is a single item (the
 asked hash).
 
 ## Where it runs

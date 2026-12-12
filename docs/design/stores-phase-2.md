@@ -31,7 +31,7 @@ later**.
 | Pack write `POST /nodes` (`:node` + `:literal`) | Done |
 | Pack-filled `GET /node/{hex}` (BFS `pack-under`) | Done |
 | Write novelty (`:created`/`:exists`, `:complete`/`:partial`) | Done |
-| Leaf-chunking 2a–2d | Done (default budget **1024**) |
+| Leaf-chunking 2a–2d | Done (default budget **1024** at the time; 4096 since M1.1a) |
 | Intermediate FT/HAMT literals (2c′) | Done |
 | Browser todo demo (CLJS remote) | Done |
 | `ft/single` elision (implicit leaf singles) | Done (side quest; value layer) |
@@ -71,7 +71,7 @@ layer.
 **Doc:** [leaf-chunking.md](leaf-chunking.md) — **2a–2d all Done.**
 
 Wire-only packing: durable values stay pure FT/HAMT. Soft budget default
-**1024** bytes (measured). Encode `:literal` when realized content fits;
+**4096** bytes (it was 1024, measured, when this was written). Encode `:literal` when realized content fits;
 otherwise `:node` + walk. Intermediate `ft/*` / `hamt/*` may ship as leaf-payload
 literals when dry-run hash matches.
 

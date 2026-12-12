@@ -18,7 +18,7 @@ Dacite lets applications work with **immutable Values** functionally while **Sto
 **Alpha 0.2** — Clojure / SCI reference implementation: hash fusion, content
 stores, values, rooted stores, pack transport, wire-v1 binary packs (JVM +
 browser), remote HTTP service (**480+ tests**). Soft pack budget default
-**1024**. APIs may change; see [CHANGELOG.md](CHANGELOG.md).
+**4096**. APIs may change; see [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
 

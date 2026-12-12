@@ -1,6 +1,7 @@
 # Leaf-chunking (transport packing) design
 
-**Status:** SHIPPED — 2a–2f done (default soft budget **1024 sent bytes**).
+**Status:** SHIPPED — 2a–2f done (default soft budget **4096 sent bytes**
+since M1.1a; it was 1024 when 2a–2f shipped, see 2g).
 Realized-value literal law below; intermediate FT/HAMT leaf-payloads (2c′);
 wire-sized include-then-seal (2e); size-bytes Layer 1 gate + nested
 `run`/`repeat` (2f).
@@ -230,7 +231,7 @@ Reproduce: `cd impl/clojure && clojure -M:dev -m dacite.bench.todo-bw --budget-s
 | **2b′** | Systematic `literal-of` / `materialize-literal!`, recursive nested `{:type :body}` forms, tests per value type + nested/empty/todo. **Done.** |
 | **2c** | Large trees / blobs: cheap size cue gate; refuse root literal and walk `:node` + child literals; `encode-summary`. **Done.** |
 | **2c′** | **Intermediate literals** (`ft/*`, `hamt/*`) as ordered leaf/entry payloads; rebuild + dry-run hash gate. **Done.** |
-| **2d** | Budget sweep; measured default **1024**. **Done.** |
+| **2d** | Budget sweep; measured default **1024** (history: the default is 4096 since M1.1a). **Done.** |
 | **2e** | Seal `pack-under` / `pack-items` on **sent** (wire-v1) bytes; literal gate ≤ 1k. **Done.** |
 | **2f** | Layer 1 gate = `size-bytes`; nested `run`/`repeat` on sequence literals. **Done.** |
 
@@ -425,7 +426,7 @@ Normative draft: **[docs/spec/wire-v1.md](../spec/wire-v1.md)**.
 
 ## 2g. Leaf page budget: 4 KiB (M1.1a, decided by Jonathan, Nov 2 2026)
 
-`lit/page-budget` (the payload bytes an `ft/digit` or `ft/node` page holds) was 1024. It is now **4096**, and a string or blob counts its length + 5 against the budget (its wire framing). It is a separate knob from the soft pack chunk budget (`pack/default-budget`, still 1024) and from the largest literal (`pack/default-max-literal`, one frame payload).
+`lit/page-budget` (the payload bytes an `ft/digit` or `ft/node` page holds) was 1024. It is now **4096**, and a string or blob counts its length + 5 against the budget (its wire framing). It is a separate knob from the soft pack chunk budget (`pack/default-budget`, 4096 since the PR after #9; it was 1024) and from the largest literal (`pack/default-max-literal`, one frame payload).
 
 **No value hash changes.** A node hashes `(type, elements-fuse)`; a budget changes only how elements are grouped into pages. Eight shapes were hashed on `main` and on the branch and are identical, and a test pins seven of them (`value-hashes-are-the-same-as-before-the-4-kib-leaf-budget`). The hash of an inner page depends on its grouping, so the fixtures that name inner pages (`item-stream-*`, four `wire-v1` `chunk-node-*` message files) were regenerated; no `hash.hex` of `wire-v1` and no root hash of a peer fixture moved.
 
