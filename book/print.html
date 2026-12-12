@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3e6dea43.js";
+            window.path_to_searchindex_js = "searchindex-9a274789.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-5e6c97cc.js"></script>
@@ -183,6 +183,15 @@
 persist and transmit them. Values are content-addressed: identity is the
 hash, updates return new values, unchanged parts are shared. A rooted store
 adds one mutable root hash so a running program has a current snapshot.</p>
+<p>Dacite is meant as a substrate for building <strong>networked applications</strong>. The
+“base” in database is the problem: a database pins data to a location, and an
+application needs layers of queries, APIs, serialization, and error handling
+to lift it into its logic. Dacite answers with two things: <strong>native
+structured data</strong>, so there is no query or ORM layer between your code and a
+value, and a <strong>store transportation layer</strong>, where communication is a
+content-addressed store and a peer sends only the nodes the other side lacks.
+The aim is to collapse the plumbing and networking code of a networked
+application so that mostly the core logic remains.</p>
 <p>This book is for people <strong>writing applications</strong>. Implementors of a new host
 or store backend will want <a href="#chapter-1-content-stores">How it works</a> as well.</p>
 <h2 id="reading"><a class="header" href="#reading">Reading</a></h2>
