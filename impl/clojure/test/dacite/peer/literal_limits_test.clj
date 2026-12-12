@@ -198,8 +198,9 @@
    `build-literal` builds a literal when its bound is within one frame payload
    (the real size check then enforces the cap), so it also reports the literals
    whose bound was between the cap and a frame and whose real size is over the
-   cap. Those are the intended refusals (a vector of 1,000 distinct short
-   strings: a 15,938 B literal item with a 15,938 bound, over the 4,096 cap; a
+   cap. Those are the intended refusals (a vector of the 1,000 distinct strings
+   \"str0xxxxxx\" .. \"str999xxxxxx\": a 15,938 B literal item with a 15,938 bound,
+   over the 4,096 cap; a
    string or a blob keeps the cap as its gate and is not built over it), not
    misses."
   [misses]
@@ -449,9 +450,10 @@
   ;; encode-value reports a literal that its bound let through and that then
   ;; did not fit or did not round-trip. None may. (A literal whose bound was
   ;; over the cap but within a frame is built and dropped on purpose: see
-  ;; `bound-misses`. A vector of 1,000 distinct short strings is such a case
-  ;; (15,938 B literal item, bound 15,938, cap 4,096), and the reports of it are
-  ;; not misses.)
+  ;; `bound-misses`. A vector of the 1,000 distinct strings "str0xxxxxx" ..
+  ;; "str999xxxxxx" is such a case (15,938 B literal item, bound 15,938, cap
+  ;; 4,096; other strings give other sizes), and the reports of it are not
+  ;; misses.)
   (let [misses (atom [])]
     (binding [pack/*on-bound-miss* #(swap! misses conj %)]
       (doseq [shape [[:string 30000] [:astral 4000] [:one-byte [[:u8 :char] 2 2600]]

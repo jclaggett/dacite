@@ -171,7 +171,7 @@
                  " sync (packets/sync, request + data + ack: informational only); data-msg packets counts"
                  " only the data messages (those the responder sends)."
                  " Raw is one data message of the edit's novel bytes, so its two counts are equal."
-                 " Target: a single-value edit fits in one packet, measured on data-msg packets."))
+                 " The one-packet target for a single-value edit belongs to the future remote-operations layer, not to the core and wire layers; data-msg packets is the column to read for it."))
           " Edge fixtures excluded."))))
 
 ;; -----------------------------------------------------------------------------

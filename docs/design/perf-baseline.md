@@ -269,7 +269,8 @@ across the fixture's re-sync and its stream, as for bytes per edit):
   headline counts only edit syncs.)
 * **data-msg packets**: only the data messages, the ones the responder sends,
   which carry the items (one per edit sync for the realistic fixtures). The
-  target is measured on this column.
+  one-packet target, which belongs to the future remote-operations layer, is
+  measured on this column.
 
 Packet means are printed with one decimal (stored as tenths of a packet),
 so a mean between two whole numbers is not rounded away; maxima are whole
@@ -281,10 +282,14 @@ its own, so raw's packets/sync and raw's data-msg packets are the same count,
 `--payload BYTES` and defaults to 1,200 B (WebRTC data channels); 0, a
 negative number, a non-numeric value or a missing value is rejected with
 `--payload needs a positive integer number of bytes`.
-**Target: a single-value edit fits in one packet, measured on the
-data-message packets (Jonathan's decision); packets per sync (request + data
-+ ack) is informational only.** Today no realistic fixture meets it on the
-wire: their data messages take 2 to 7 packets at 1,200 B (4 to 9 packets per
+**The one-packet target for a single-value edit belongs to the future
+remote-operations layer, not to the core and wire layers (Jonathan's
+decision, Dec 11 2026): the single-edit overhead at the core/wire layer is
+well understood. See [roadmap.md](../roadmap.md).**
+The data-message packets column is still the one to read for a single edit,
+and packets per sync (request + data + ack) is informational only. Today no
+realistic fixture's edit fits in one packet on the wire: their data messages
+take 2.3 to 5.3 packets on average (up to 7) at 1,200 B (4 to 9 packets per
 sync), where raw's novel bytes fit in one.
 
 Edge fixtures are left out. Every run prints these two tables under the full

@@ -109,7 +109,7 @@ remote HTTP store        (dacite.store.browser)
 | `dacite.store.browser` | Browser `fetch` client (`:binary true` default). `drive` keeps `IStore` synchronous. Its JVM server was removed (HTTP removal slice 2); only the todo and explorer pages use it |
 
 `pack/flush-from!` finds the outermost `IChunkTransport` and sends budgeted
-chunks (default soft budget **1024** bytes).
+chunks (default soft budget **4096** bytes).
 
 ---
 
