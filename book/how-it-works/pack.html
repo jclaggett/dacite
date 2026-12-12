@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-b2df06ea.js";
+            window.path_to_searchindex_js = "../searchindex-3e6dea43.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-5e6c97cc.js"></script>
@@ -190,10 +190,10 @@ materializes through normal constructors; hash must match)</li>
 <li><strong><code>:node</code></strong> — the stored cell, children fetched later</li>
 </ul>
 <p>Layer 1 (<code>encode-item</code>) prefers a literal when cached <code>size-bytes</code> is ≤
-the budget (default <strong>1024</strong>) and a dry-run hash matches. Sequence
+the budget (default <strong>4096</strong>) and a dry-run hash matches. Sequence
 bodies collapse contiguous same-type leaves to nested <code>run</code> / <code>repeat</code>.
 Layer 2 seals on <strong>sent</strong> bytes (wire-v1 by default). The item that
-crosses 1024 is kept (~2× possible). Budget <strong>0</strong> is a single item (the
+crosses 4096 is kept (~2× possible). Budget <strong>0</strong> is a single item (the
 asked hash).</p>
 <h2 id="where-it-runs"><a class="header" href="#where-it-runs">Where it runs</a></h2>
 <div class="table-wrapper">
