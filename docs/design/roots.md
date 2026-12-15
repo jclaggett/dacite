@@ -1,120 +1,213 @@
 # Dacite Roots (Design Note, Draft)
 
-Status: draft, Nov 5, 2026. Owner: Jonathan Claggett (design lead). Prepared by the Dacite Programmer bot for Jonathan's review.
-**Pointer (Nov 9).** The peering plan no longer treats the origin as a peer directory, and Phase 6 is the Value Browser. A root is a mutable reference a named peer publishes. This note's suggest flow is still the Nov 5 sketch.
+Status: draft. Owner: Jonathan Claggett (design lead).
+**Revised Dec 15, 2026** (Jonathan, with Grok Bot), in the dsync design session. Roots sit in a layer above the content-addressed memory. One Root memory has one root. The root lives in a reserved slot, moves only by an authorized, signed compare-and-set, and is read-only to remote peers. The first user is dsync.
+**Pointer (Nov 9).** The peering plan no longer treats the origin as a peer directory. A root is a mutable reference a named peer publishes.
+**History (Nov 5).** The Nov 5 sketch (publish, query, suggest) is kept below, marked where Dec 15 supersedes it.
 **Spec only: no code, no frozen wire format.** Message shapes below are sketches to think with, not a protocol.
 
-## Purpose
+## Revision, Dec 15, 2026
 
-Entries are immutable and content-addressed, so peering (`docs/spec/peer-v1.md`) moves them safely between peers that do not trust each other. A **root** is the one mutable thing: a hash that names "the current value" of a store. Today the origin keeps it (`GET /root`, `POST /root/cas`, `GET /events` in `docs/design/service.md`). Peers serve only reads (`peering-design-note.md`, `peer-v1.md` C34, C36), so nothing in peering says how a peer learns the current root, or how a change gets to the origin.
+Decisions from the design session:
 
-The roots layer covers three things:
+1. **Model.** A Dacite Store is content-addressable memory, like RAM. References of any kind live in a layer above it.
+2. **Two APIs.** A pure memory has put and get. A Root memory is a pure memory plus one root slot, with read-root, compare-and-set (authorized) and watch.
+3. **Naming is open.** Working terms in this note: "pure memory" and "Root memory".
+4. **One root.** One root pointer per Root memory. It can point to a map of named values, which gives any number of named refs.
+5. **One atomic op below.** The low layer gains exactly one atomic op: compare-and-set on a reserved slot. The proposed slot is the zero key.
+6. **Authorization from the start.** Compare-and-set requires authorization. The slot holds a small signed root record.
+7. **Remote is read-only.** Over `dacite-roots`, a remote peer may query and watch a root. Compare-and-set stays local. The suggest flow is deferred.
+8. **First user: dsync**, an rsync-like one-way directory mirror.
+9. **Goal.** The smallest roots implementation that unblocks dsync, without painting into a corner.
 
-1. **Publish** a public root: a server says "my current root is H".
-2. **Query** it: a peer asks a server for its current public root, and may watch for changes.
-3. **Suggest**: a trusted peer says "I have a new root R that you may want", and the server, if it agrees, **pulls R with `get`** (the ordinary peer protocol, which verifies every entry) and updates its own root itself.
+## Model: memory below, references above
 
-A suggestion carries no data and changes nothing by itself. All the bytes still travel as verified `get` streams, and the server stays the only place a root changes.
+Entries are immutable and content-addressed. A store of entries works like RAM: you put content at its address and get it back by address. Nothing in it points to "the current value".
+
+A **root** is the one mutable thing: a reference that names the current value. References are not content, so they belong in a layer above the memory. The existing Rooted Store (`docs/book/04-rooted-stores/chapter.md`) is that layer today.
+
+Peering (`docs/spec/peer-v1.md`) moves entries safely between peers that do not trust each other, and serves only reads. Peering does not say how a peer learns the current root. That is the roots layer.
+
+*Nov 5 framing, superseded in part:* the Nov 5 note said the origin keeps the root (`GET /root`, `POST /root/cas`, `GET /events`). The HTTP origin was removed in November. A named peer holds the root now.
+
+## Two APIs
+
+| API | Operations | Notes |
+|---|---|---|
+| **Pure memory** | put, get | Content-addressed. Puts are idempotent, so they need no atomic update. |
+| **Root memory** | pure memory, plus read-root, compare-and-set (authorized), watch | Adds one root slot. |
+
+- **Only a Root memory can safely garbage-collect.** GC starts from the root and keeps what is reachable. A pure memory does not know what is live. So LRU and remote memories are naturally pure. (Book chapter 4, section 4.6, already puts GC with roots.)
+- **Watch** is part of the Root API. In one process it is free (local callbacks). Two processes sharing one LMDB or file memory need polling or a file watcher. See open question 3.
+- **Compare-and-set is authorized.** See "Authorization" below.
+
+## One root, many names
+
+Logically, a Root memory has one root pointer. That root can point to a map of named values. So one root holds any number of named refs.
+
+The cost: unrelated refs share one compare-and-set. Two writers that change different names still conflict. Since the root is a map, retry or merge is easy.
+
+This answers old open question 1 for now: a single root, not named slots.
+
+## The reserved slot
+
+A Root memory should work on top of any memory. But compare-and-set needs atomicity, and put and get do not give it. So the low layer gains exactly **one** atomic operation: compare-and-set on a **reserved slot**. A mem atom, LMDB and a file can each do this cheaply.
+
+**Proposed slot: the zero key.** Every real hash is the digest of a state in SL(2, F_p), a 2x2 matrix with determinant 1 (`docs/book/02-hash-fusion/chapter.md`). The zero matrix has determinant 0, so it is not a state. Do not use the identity matrix: empty sequences hash to the identity.
+
+Caveat, checked against the code: store keys are 32-byte **digests** of the 128-byte state, not the state itself. The digest is xor-linear and not injective. So the zero digest is not provably outside the set of real hashes, even though the zero matrix is outside SL(2, F_p). A real collision is very unlikely, and a reserved key is safe by rule anyway. See open question 5.
+
+The zero key breaks the rule "key = hash of value". So:
+
+- LRU eviction must never evict it.
+- GC must never sweep it.
+- A peer must never serve it over `dacite-peer`.
+- Receivers must never hash-verify it.
+
+Today's code keeps the root apart from content instead: a `ROOT` file, or the LMDB `meta` database. See open question 5.
+
+## Authorization
+
+Compare-and-set requires authorization from the start, so authorization is baked in.
+
+**Signed root record.** The slot holds a small signed record:
+
+    {"root" <hash-ref | nil>, "seq" <u64>, "key" <signer public key>, "sig" <signature>}
+
+- `seq` only goes up. This keeps the Nov 5 `seq` rule: watchers keep the highest `seq` they have seen and drop anything less than or equal to it.
+- The signature covers the root hash and `seq`.
+- **Ed25519** is the proposed signature scheme. It is standard and small, and Node `crypto` and Java 15+ support it natively. The design does not depend on this choice.
+
+**Authorizer hook.** A Root memory is built with an authorizer. It decides which keys may read and which may write. Same hook, separate rules for read and write.
+
+**Reads are weak protection by themselves.** A root hash is useless without `get`. Real read protection lives at `get`, or in encryption. Watch counts as a read.
+
+**dsync v1 policy.** Reads are open to anyone who can reach the peer. Writes are allowed only for the owner's key.
+
+**Signed roots answer old open question 2.** Any peer can relay a root. The receiver checks the signature itself, so it does not have to trust the relay.
+
+*Nov 5 note, updated:* "Roots are claims, not proofs" still holds for currency. A signature proves who wrote a root, not that it is the latest. The `seq` rule covers order.
+
+## Remote roots
+
+Roots share the peer connection and use their own channel, `"dacite-roots"`, beside `"dacite-peer"`. The channel rules are unchanged from Nov 5 (see below).
+
+Over `dacite-roots`, a remote peer may only **query** and **watch** a root. Compare-and-set stays local. The suggest flow is deferred. One-way sync does not need it.
+
+## First user: dsync
+
+dsync is an rsync-like, one-way directory mirror. Pipeline:
+
+1. Local dsync runs on directory D.
+2. Local dsync imports D into a local disk Dacite memory.
+3. Local dsync watches D for changes and reimports changed files.
+4. Local dsync runs a peer.
+5. Remote dsync is pointed at that peer by an explicit address, and given a directory path. Discovery is deferred.
+6. Remote dsync fetches the Dacite value into its local disk memory.
+7. Remote dsync exports the value into the directory path. It compares the old root with the new one and touches only changed files, deletes included. It writes a temp file, then renames it.
+8. Remote dsync watches the peer's root for changes.
+
+Known limitation: each file is a blob, a finger tree of byte leaves cut by position (fixed-size runs). An insert near the start of a big file shifts every later leaf on reimport, so most of the file looks new. Appends and same-size edits are fine. This is fine for v1.
 
 ## One connection, its own channel
 
+*(Nov 5 text, kept.)*
+
 Roots does not open its own connection. It shares the peer connection (one `RTCPeerConnection`, one handshake) and uses its own **named channel, `"dacite-roots"`**, beside `"dacite-peer"`. The channel model, the transport interface and the close rules are in the WebRTC plan: `docs/plan/peering.md` (M3.1 and M3.2) and `docs/spec/peer-v1.md` section 5 (`dacite.peer.transport`: `ITransport`, `IChannel`).
 
-What that means for this note:
+- **Peering never sees a roots message, and roots never sees a peer frame.** A garbage message on `dacite-roots` cannot end a peer session.
+- **Each channel's close ends only that layer.** A connection close ends both.
+- **Flow control and message size are per channel.** Roots messages are small, so neither should matter in practice.
+- *Superseded for now (Dec 15):* "A suggestion makes the server a `get` client of the suggester." That dependency belongs to the deferred suggest flow.
 
-- **Peering never sees a roots message, and roots never sees a peer frame.** Different channel, different codec, different session state. A garbage message on `dacite-roots` cannot end a peer session (the M3.1 check `peer-never-sees-roots-messages` pins this from the peering side).
-- **Each channel's close ends only that layer.** Closing `dacite-roots` leaves the peer session open (and the reverse). A connection close ends both.
-- **Flow control and message size are per channel**, as for peering: the roots channel has its own `bufferedAmount` and its own `maxMessageSize`. Roots messages are small (a hash and a few fields), so neither should matter in practice.
-- **A suggestion makes the server a `get` client of the suggester.** The pull goes over `dacite-peer` of the same connection (or any other peer the server asks). That needs a node that is both a client and a responder on one connection, which M3.1 slice 1 does not build (one client talks to one responder per channel). It is a dependency of the suggest flow, not of publish and query.
+The transport already knows the channel. `dacite.peer.transport/roots-channel` is `"dacite-roots"`, and the browser and nbb transports open it. No roots messages exist yet.
 
 ## Message shapes (sketch)
 
-Illustrative only; the names, the keys, the codec and the framing are all open. The likely direction is the same as peer-v1 section 2: a message is a small Dacite value (a map with string keys) in the wire-v1 profile, with a message type and an id in a small envelope, so there is one codec and one set of fixtures across layers. Hashes would be hash references as in peer-v1.
+Illustrative only. Names, keys, codec and framing are open. The likely direction is the same as peer-v1 section 2: a small Dacite map in the wire-v1 profile.
+
+Revised Dec 15: the `root` message carries the signed root record.
 
 ```clojure
-;; Query and publish. Request/response by id.
-{:type :root-query   :id 1}                              ;; "what is your public root?"
-{:type :root         :id 1 :value {"root" <hash-ref | nil>
-                                   "seq"  <u64, required>}}   ;; monotonic; see below
+;; Query. Request/response by id.
+{:type :root-query   :id 1}
+{:type :root         :id 1 :value {"record" {"root" <hash-ref | nil>
+                                            "seq"  <u64>
+                                            "key"  <signer public key>
+                                            "sig"  <signature>}}}
 
-;; Watch: the peer asks to hear changes (what GET /events does over SSE today).
+;; Watch: the peer asks to hear changes.
 {:type :root-watch   :id 2}
-{:type :root         :id 2 :value {"root" <hash-ref | nil>
-                                   "seq"  <u64, required>}}   ;; and again on each change
+{:type :root         :id 2 :value {"record" {...}}}     ;; and again on each change
 {:type :root-unwatch :id 2}
 
-;; Suggest: "R is a root you may want".
-{:type :root-suggest :id 3 :value {"root" <hash-ref>
-                                   "base" <hash-ref | nil>      ;; CAS expectation; see below
-                                   "note" <short string, optional>}}
-{:type :root-suggest-result :id 3 :value {"status" "pulling"}}  ;; accepted for consideration
-{:type :root-suggest-result :id 3 :value {"status" "applied" "root" <hash-ref> "seq" <u64>}}
-{:type :root-suggest-result :id 3 :value {"status" "declined" "reason" "stale-base"}}
+{:type :error :id 2 :value {"code" "..." "message" "..."}}
 
-{:type :error :id 3 :value {"code" "..." "message" "..."}}
+;; Deferred (Dec 15): root-suggest and root-suggest-result, with "base".
+;; See "The suggest flow" below.
 ```
 
-Notes on the sketch:
+Notes:
 
-- **One public root per server, or named roots?** `service.md` gives each user a dedicated store and root, so "the public root" of a connection is clear today. Whether a `"slot"` or name key is needed (several roots on one server) is open.
-- **`seq` is required and only goes up.** Every `root` message carries a server-assigned sequence number that increases on every successful root change (including the first set from nil). Watchers keep the highest `seq` they have seen and **drop** any `root` whose `seq` is less than or equal to it, so a late or reordered delivery cannot roll a watcher backwards. `seq` replaces the earlier optional `as-of`.
-- **`base` is the CAS expectation, checked when the root is applied.** It is the root the suggester started from. `base` of `nil` means "there is no root yet" (the empty store), not "I do not care". The server does **not** check `base` when the pull starts: a concurrent writer may move the root while the pull is in flight. The check is at apply time, as part of the server's own CAS. If the current root is no longer `base`, the suggestion is declined with `stale-base` (the concurrent write wins). The nodes already pulled stay in the store as an unreferenced cache until GC; they are not rolled back.
-- **`status` may be several steps.** A suggestion that is pulling and verifying takes time, so a result may come as `"pulling"` first and `"applied"` or `"declined"` later (or the suggester just watches for the new root and its `seq`).
-- **Roots are claims, not proofs.** A hash proves content (every entry verifies), never that a root is *current*. A root reported by a peer is a hint: it may be stale or a lie about currency, though never about content. Only the origin's answer is authoritative for "current". What a client does with a peer-reported root (use it for a fast first read, confirm with the origin) is a client policy, not a wire rule.
+- **`seq` is required and only goes up.** Watchers drop any `root` whose `seq` is less than or equal to the highest seen. A late or reordered delivery cannot roll a watcher backwards.
+- **The receiver verifies `sig`** against `key`, and checks `key` against the keys it trusts for this root.
+- *Nov 5, deferred:* `base` was the CAS expectation for a suggestion, checked at apply time. `nil` meant "no root yet".
 
-## The suggest flow
+## The suggest flow (deferred, Dec 15)
 
-```
-suggester (trusted peer)                       peer (publishes the root)
-  |-- dacite-roots: root-suggest {R, base} --->|
-  |                                            |  trust: allowed? rate ok? size/quota budget ok?
-  |<-- root-suggest-result {pulling} ----------|  (base is NOT checked yet)
-  |<== dacite-peer: get R  (that peer is the client here) ==|
-  |=== item-stream: R's entries ==============>|  every entry verified before store (C27 to C33);
-  |                                            |  a bad entry ends the peer session (C13)
-  |                                            |  closure check: R is fully stored and verified
-  |                                            |  CAS now: current root must still equal base
-  |                                            |  (nil base = no root yet); else stale-base
-  |<-- root-suggest-result {applied | declined}|  pulled nodes stay as cache if declined
-  |<-- root {R, seq} to every watcher ---------|
-```
+*Kept as history. Not part of the smallest slice.*
 
-1. The suggestion arrives on `dacite-roots`. The server checks its trust policy first: is this peer allowed to suggest, is it under its rate limit, and does a **size/quota budget** for this pull look acceptable (an upper bound on bytes or entries the server is willing to take for this suggestion)? It may decline without reading further. It does not check `base` yet.
-2. The server pulls R with `get` over `dacite-peer`, the usual way: read-only for the suggester, rate-limited, every entry verified before it is stored, a bad entry ends that peer session (peer-v1 section 12). A suggester that lies about R only wastes its own session. The budget from step 1 bounds how much it will take.
-3. The server checks that what it holds is a complete, verified value (the value-layer closure check that `store-composition-pack.md` says must come before a CAS), then makes its **own** root update by the same compare-and-set it uses for any writer. **That CAS is where `base` is checked:** the current root must still equal `base` (`nil` only when there is no root yet). A concurrent write that moved the root yields `stale-base`. On decline, the nodes already pulled are left in the store as an **unreferenced cache** until ordinary GC; they are not deleted as part of the decline.
-4. The result is reported to the suggester, and the new root (with its new `seq`) to watchers.
+In the Nov 5 sketch, a trusted peer sends `root-suggest {R, base}`. The publisher checks trust and a size/quota budget, pulls R with `get` over `dacite-peer`, verifies every entry, checks the closure, and then does its own compare-and-set. If the current root is no longer `base`, it declines with `stale-base`. Old open questions 3 to 7 are about this flow and are deferred with it.
 
-## Trust model (sketch)
+The Nov 5 trust model said the same thing Dec 15 keeps: a root changes only by the publisher's own compare-and-set, under its own authorization rules. An unknown peer may query and watch. A suggestion is advice and cannot move the root.
 
-- **The server remains the authority for root updates.** A root changes only by the server's own CAS, under the server's own authorization rules (`docs/authorization.allium`). A suggestion is advice. It cannot write to the server's store (peers are read-only) and cannot move the root.
-- **Who may suggest.** By default nobody: an unknown peer may query and watch, as it may `get`, and its suggestions are dropped (or answered `declined`). The server accepts suggestions from peers it **trusts**: peers named in its configuration (admin-configured peers, M7.1), or, later, peers that prove they act for a user who may write that root. How a peer is identified and what it must prove is the authentication question (out of scope here); the room token of the first signaling server is *not* a credential for this.
-- **A trusted peer can still be wrong.** The server verifies everything it pulls and may decline for any reason (stale `base` at apply time, content it does not want, rate limits, the size/quota budget). Trust decides who may be *heard*, never what is accepted without checking. The size/quota budget is part of the trust check before the pull, so a trusted peer cannot fill the store by suggesting a huge value.
-- **Privacy.** A query tells the server who asked; a watch tells it who is interested. Same note as peering open question 3.
-- **No new data path.** All content moves through `get` and its verification. If roots were removed, peering would be unchanged.
+## Smallest slice for dsync
+
+Build:
+
+1. **Reserved-slot compare-and-set** on mem, file and LMDB memories. One atomic op.
+2. **Signed root record** `{root, seq, key, sig}`, with Ed25519 and a strictly increasing `seq`.
+3. **Authorizer hook**, with the dsync v1 policy: reads open, writes owner key only.
+4. **Local read-root and watch** on a Root memory.
+5. **`root-query` and `root-watch`** over `dacite-roots`, returning the signed record.
+
+Out of scope for this slice:
+
+- The suggest flow, and remote compare-and-set.
+- Named slots. One root, holding a map, is enough.
+- Peer discovery. dsync v1 uses an explicit address.
+- Tighter read rules, other key types, and key distribution.
+- Cross-process watch, unless dsync turns out to need it.
+- Renaming.
+
+Not painting into a corner: the authorizer hook, signed records and monotonic `seq` are in place from day one. Tighter read rules, other key types and the suggest flow can be added later.
 
 ## Out of scope for now
 
 - The full protocol: message set, keys, codec, framing, error codes, versioning, fixtures, conformance rules.
-- Authentication and authorization details: how a suggester proves who it is or whom it acts for; per-root permissions; signed roots; how this meets `authorization.allium`.
-- Any implementation, including the combined client-and-responder node the suggest pull needs.
-- Multiple named roots per server; history, snapshots or merging of suggested roots; conflict policy beyond "decline a stale `base`".
-- Root discovery (finding who publishes a root for what). A peer list is a value at a root, above peering (plan Phase 6, M6.6). mDNS and a configured list of peer URLs are plan Phase 7, ways to learn a URL. The old peering-plan M6 origin directory is set aside.
-- Replacing the origin's `GET /root`, `POST /root/cas` and `GET /events`: they stay as they are; this layer is for peers on a WebRTC connection.
+- Root discovery. A peer list is a value at a root, above peering. mDNS and a configured list of peer URLs are later ways to learn a URL.
+- How signed roots meet `docs/authorization.allium`. That model is referenced, not redesigned.
 
 ## Open questions
 
-1. Is a root a named slot or the single root of a store? (Decide with the first user of query.)
-2. Should an answer to `root-query` be signed by the server, so a peer can relay it and a client can check it without asking the origin?
-3. May a server pull a suggested root from a peer other than the suggester (the suggester only names the hash)? Probably yes: `get` already picks peers.
-4. Does the server need the suggester to stay connected while it pulls, or may it finish from other peers?
-5. How much of an unfinished suggestion survives a roots-channel close (the pull continues, the result is lost)?
-6. Should `base` mismatch ever be accepted, say for a fast-forward the server can prove (R contains `base`'s value)? (Default: no; decline with `stale-base`.)
-7. How is the size/quota budget for a suggestion expressed (bytes, entry count, depth), and is it advertised to the suggester?
+1. **Naming.** Rename Stores and Rooted Stores? Ideas: "Dacite Cache" vs "Dacite Refs/Roots". Grok Bot suggested "Memory" over "Cache", since cache implies discardable, and "Root" over "Ref", since there is one. Not decided.
+2. **Key management and distribution.** How does a writer get its key, and how do watchers learn which keys to trust?
+3. **Cross-process watch.** Polling or a file watcher, when two processes share one LMDB or file memory?
+4. **Where `seq` lives.** In the signed record, chosen by the writer, or assigned by the slot?
+5. **The reserved slot.** Is the zero key stored inside the content memory, or beside it (today: `ROOT` file, LMDB `meta`)? And does the zero digest need a rule, given that digests are not injective?
+
+Answered or deferred:
+
+- Old 1 (named slot or single root): single root, Dec 15.
+- Old 2 (signed answers, so a root can be relayed): yes, signed root records, Dec 15.
+- Old 3 to 7 (suggest flow): deferred with the suggest flow.
 
 ## Where this connects
 
-- `docs/plan/peering.md`: M3.1 and M3.2 (the approved WebRTC plan, named channels, slices). Phase 6 is the Value Browser. Origin signaling is set aside. Phase 7 is a later way to learn a peer URL.
-- `docs/spec/peer-v1.md`: section 5 (named channels, `maxMessageSize` clamp, close rules), section 6 (`get`), section 12 (verification, read-only rule).
-- `docs/design/peering-design-note.md`: peers serve only reads; root updates and CAS stay with the origin.
-- `docs/design/service.md`: today's root endpoints (`GET /root`, `POST /root/cas`, `GET /events`).
+- `docs/plan/peering.md`: M3.1 and M3.2 (named channels). Peering phase 2 comes after the roots layer.
+- `docs/spec/peer-v1.md`: section 5 (named channels, close rules), section 6 (`get`), section 12 (verification, read-only rule).
+- `docs/design/peering-design-note.md`: peers serve only reads. Root updates are the roots layer.
+- `docs/book/04-rooted-stores/chapter.md`: the rooted store contract (CAS, watches, GC).
+- `docs/book/02-hash-fusion/chapter.md`: SL(2, F_p) states, the identity, and the digest.
+- `impl/clojure/src/dacite/rooted.cljc`: `RootedStore`, `IRootCell` (mem, file, LMDB).
 - `docs/authorization.allium`: the authorization model a root update must still satisfy.
