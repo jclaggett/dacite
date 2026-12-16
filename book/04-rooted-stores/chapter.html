@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-9a274789.js";
+            window.path_to_searchindex_js = "../searchindex-46fb3305.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-5e6c97cc.js"></script>
@@ -292,6 +292,7 @@ rooted-store(content-store, lmdb-root-cell(lmdb)) # durable root beside LMDB con
 <p>This is the seam through which peers coordinate: a source installs a new root (via CAS), then pushes that hash; subscribers on the target observe the new root and fetch whatever content they lack.</p>
 <h2 id="48-lenses"><a class="header" href="#48-lenses">4.8 Lenses</a></h2>
 <p>A <strong>lens</strong> is the same rooted-store API aimed at a nested path. There is still one cell. <code>(s/lens rs path)</code> answers <code>root</code> / <code>cas-root</code> with the hash of <code>get-in</code> at <code>path</code>; a successful CAS <code>assoc-in</code>s that subtree and CASes the document cell. Two local lenses on disjoint paths do not reject each other; two writers on the same path still contend. Empty path is <code>rs</code>. Nested lenses concatenate paths. Content-store ops (<code>s-get</code> by hash) are unchanged — hashes are global.</p>
+<p>A path that runs into a leaf — a value the rest of the path cannot go through, such as a scalar inside a map — reads as nil, the same as a missing path. A write there (<code>cas-root!</code> or <code>set-root!</code>, and <code>swap!</code> or <code>reset!</code> built on them) returns <code>:path-blocked</code> instead of throwing, and leaves the document unchanged. A stale expectation is still an ordinary mismatch (<code>false</code>). A write of nil still removes the key, like <code>dissoc</code>. On the JVM, the typed atom methods <code>compare-and-set!</code>, <code>swap-vals!</code> and <code>reset-vals!</code> cannot return a keyword: <code>compare-and-set!</code> returns <code>false</code> when blocked, and the <code>-vals!</code> pair returns the unchanged root twice.</p>
 <p>Path keys are Dacite values (a key may itself be any value). A Dacite vector argument <strong>is the path</strong>, not a request to focus that vector as the document root. A host seq is the same sugar <code>get-in</code> already takes.</p>
 <p>A lens is not a second root cell and not an HTTP path: <code>GET /root</code> and <code>POST /root/cas</code> still name the document hash. Over a remote store a lens still CASes that document hash.</p>
 <p>See <a href="../guide/commit.html">Commit loops</a>.</p>
