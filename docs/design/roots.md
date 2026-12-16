@@ -13,7 +13,7 @@ Decisions from Jonathan:
 
 1. **Paths.** `get-root`, `watch-root` and compare-and-set take an optional `path`, a Dacite vector into the root value. An empty or absent path means the whole root.
 2. **Missing path on read.** `get-root` on a missing path returns nil, not an error.
-3. **Compare-and-set on paths.** A missing key in an existing map counts as nil and may be created. Missing intermediate maps fail in v1. A path that runs into a leaf fails with its own reason, `:path-blocked`.
+3. **Compare-and-set on paths.** A missing key in an existing map counts as nil and may be created. *Updated later on Dec 16:* a path compare-and-set with old nil creates missing intermediate maps, following the lens pattern. A path that runs into a leaf fails with its own reason, `:path-blocked`.
 4. **Path watches.** A path watcher hears only when the sub-value at its path changes.
 5. **Remote compare-and-set.** Authorized compare-and-set works for local and remote callers alike. This supersedes Dec 15 item 7 (remote is read-only, compare-and-set stays local) and brings back the suggest flow as a signed path compare-and-set.
 6. **Authorizer and paths.** The authorizer receives the path, so per-subtree permissions can come later without an API change.
@@ -68,7 +68,7 @@ This answers old open question 1 for now: a single root, not named slots.
 
 `get-root`, `watch-root` and compare-and-set take an optional `path`. The path is a Dacite vector pointing down into the root value. An empty or absent path means the whole root.
 
-**Precedent.** Book chapter 4, section 4.8, describes lenses: `(s/lens rs path)` gives the same rooted-store API aimed at a nested path, still over one cell. A lens reads with `get-in` and writes with `assoc-in`. Path calls are that idea moved into the API itself, instead of a lens object.
+**Precedent.** Book chapter 4, section 4.8, describes lenses: `(s/lens rs path)` gives the same rooted-store API aimed at a nested path, still over one cell. A lens reads with `get-in` and writes with `assoc-in`. Path calls are that idea moved into the API itself, instead of a lens object. Path calls follow the lens pattern for missing intermediate maps (created). They differ on a path that runs into a leaf: lenses throw, path calls return `:path-blocked`.
 
 **Benefit.** A path compare-and-set compares only the sub-value at the path. Writers on paths that do not overlap do not conflict. This removes the shared-CAS cost of one root.
 
@@ -79,8 +79,8 @@ This answers old open question 1 for now: a single root, not named slots.
 | Case | Result |
 |---|---|
 | Missing key inside an existing map | Treated as nil. A compare-and-set with old nil may create it, like `assoc`. A read-then-CAS loop stays consistent with `get-root` returning nil. |
-| Missing intermediate maps | Fails in v1. Strict is the safe start. Allowing creation later is additive. |
-| Path runs into a leaf, e.g. root `{:a 32}`, path `[:a :b :c]`, old nil, new 42 | Fails with its own reason, `:path-blocked`, separate from an ordinary mismatch. |
+| Missing intermediate maps | Created, when old is nil. This follows the lens pattern (`v/assoc-in` creates intermediate maps). Decided later on Dec 16. We can change our minds later. |
+| Path runs into a leaf, e.g. root `{:a 32}`, path `[:a :b :c]`, old nil, new 42 | Fails with its own reason, `:path-blocked`, separate from an ordinary mismatch. Today's lens code throws an error here, so it will need to change. |
 
 **Watches.** A path watcher is notified only when the sub-value at its path changes, not on every root change. That is a cheap walk down the path on each root change. Lenses already fan root watches out this way.
 
@@ -216,7 +216,6 @@ Revised Dec 16: each message is a thin frame around one Dacite value. The frame 
 {"op" "root-cas-result" "status" "applied" "seq" <u64>}
 {"op" "root-cas-result" "status" "failed" "reason" "mismatch"}
 {"op" "root-cas-result" "status" "failed" "reason" "path-blocked"}
-{"op" "root-cas-result" "status" "failed" "reason" "missing-intermediate"}
 {"op" "root-cas-result" "status" "failed" "reason" "unauthorized"}
 
 {"op" "error" "code" "..." "message" "..."}
@@ -257,7 +256,6 @@ Designed, but not required for the dsync slice:
 Out of scope for this slice:
 
 - Named slots. One root, holding a map and reached by paths, is enough.
-- Creating missing intermediate maps.
 - Peer discovery. dsync v1 uses an explicit address.
 - Tighter read rules, per-subtree permissions, other key types, and key distribution.
 - Cross-process watch, unless dsync turns out to need it.
@@ -287,6 +285,7 @@ Answered or deferred:
 - Old 1 (named slot or single root): single root, Dec 15. Paths reach names inside it, Dec 16.
 - Old 2 (signed answers, so a root can be relayed): yes, signed root records, Dec 15.
 - Old 3 to 7 (suggest flow): deferred Dec 15, returned Dec 16 as signed path compare-and-set.
+- Missing intermediate maps: a path compare-and-set with old nil creates them, following the lens pattern. Decided later on Dec 16. Jonathan noted we can change our minds later.
 
 ## Where this connects
 
