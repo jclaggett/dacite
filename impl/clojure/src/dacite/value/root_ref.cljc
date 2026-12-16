@@ -84,48 +84,48 @@
                      old-v (wrap-at store old-h)
                      new-v (f old-v)
                      nh (value->root-hash store new-v)]
-                 (case (rs/cas-root! store old-h nh)
-                   :path-blocked :path-blocked
-                   true
-                   (do (notify-watches! this old-h nh)
-                       (wrap-at store nh))
-                   (recur)))))
+                 (let [ok (rs/cas-root! store old-h nh)]
+                   (cond
+                     (= :path-blocked ok) :path-blocked
+                     ok (do (notify-watches! this old-h nh)
+                        (wrap-at store nh))
+                     :else (recur))))))
        (swap [this f a]
              (loop []
                (let [old-h (rs/root store)
                      old-v (wrap-at store old-h)
                      new-v (f old-v a)
                      nh (value->root-hash store new-v)]
-                 (case (rs/cas-root! store old-h nh)
-                   :path-blocked :path-blocked
-                   true
-                   (do (notify-watches! this old-h nh)
-                       (wrap-at store nh))
-                   (recur)))))
+                 (let [ok (rs/cas-root! store old-h nh)]
+                   (cond
+                     (= :path-blocked ok) :path-blocked
+                     ok (do (notify-watches! this old-h nh)
+                        (wrap-at store nh))
+                     :else (recur))))))
        (swap [this f a b]
              (loop []
                (let [old-h (rs/root store)
                      old-v (wrap-at store old-h)
                      new-v (f old-v a b)
                      nh (value->root-hash store new-v)]
-                 (case (rs/cas-root! store old-h nh)
-                   :path-blocked :path-blocked
-                   true
-                   (do (notify-watches! this old-h nh)
-                       (wrap-at store nh))
-                   (recur)))))
+                 (let [ok (rs/cas-root! store old-h nh)]
+                   (cond
+                     (= :path-blocked ok) :path-blocked
+                     ok (do (notify-watches! this old-h nh)
+                        (wrap-at store nh))
+                     :else (recur))))))
        (swap [this f a b args]
              (loop []
                (let [old-h (rs/root store)
                      old-v (wrap-at store old-h)
                      new-v (apply f old-v a b args)
                      nh (value->root-hash store new-v)]
-                 (case (rs/cas-root! store old-h nh)
-                   :path-blocked :path-blocked
-                   true
-                   (do (notify-watches! this old-h nh)
-                       (wrap-at store nh))
-                   (recur)))))
+                 (let [ok (rs/cas-root! store old-h nh)]
+                   (cond
+                     (= :path-blocked ok) :path-blocked
+                     ok (do (notify-watches! this old-h nh)
+                        (wrap-at store nh))
+                     :else (recur))))))
 
        IAtom2
        (resetVals [this new]
@@ -143,52 +143,52 @@
                          old-v (wrap-at store old-h)
                          new-v (f old-v)
                          nh (value->root-hash store new-v)]
-                     (case (rs/cas-root! store old-h nh)
-                     ;; IAtom2 demands a vector; when blocked nothing changes.
-                     :path-blocked [old-v old-v]
-                     true
-                       (do (notify-watches! this old-h nh)
-                           [old-v (wrap-at store nh)])
-                       (recur)))))
+                     (let [ok (rs/cas-root! store old-h nh)]
+                       ;; IAtom2 demands a vector; when blocked nothing changes.
+                       (cond
+                         (= :path-blocked ok) [old-v old-v]
+                         ok (do (notify-watches! this old-h nh)
+                            [old-v (wrap-at store nh)])
+                         :else (recur))))))
        (swapVals [this f a]
                  (loop []
                    (let [old-h (rs/root store)
                          old-v (wrap-at store old-h)
                          new-v (f old-v a)
                          nh (value->root-hash store new-v)]
-                     (case (rs/cas-root! store old-h nh)
-                     ;; IAtom2 demands a vector; when blocked nothing changes.
-                     :path-blocked [old-v old-v]
-                     true
-                       (do (notify-watches! this old-h nh)
-                           [old-v (wrap-at store nh)])
-                       (recur)))))
+                     (let [ok (rs/cas-root! store old-h nh)]
+                       ;; IAtom2 demands a vector; when blocked nothing changes.
+                       (cond
+                         (= :path-blocked ok) [old-v old-v]
+                         ok (do (notify-watches! this old-h nh)
+                            [old-v (wrap-at store nh)])
+                         :else (recur))))))
        (swapVals [this f a b]
                  (loop []
                    (let [old-h (rs/root store)
                          old-v (wrap-at store old-h)
                          new-v (f old-v a b)
                          nh (value->root-hash store new-v)]
-                     (case (rs/cas-root! store old-h nh)
-                     ;; IAtom2 demands a vector; when blocked nothing changes.
-                     :path-blocked [old-v old-v]
-                     true
-                       (do (notify-watches! this old-h nh)
-                           [old-v (wrap-at store nh)])
-                       (recur)))))
+                     (let [ok (rs/cas-root! store old-h nh)]
+                       ;; IAtom2 demands a vector; when blocked nothing changes.
+                       (cond
+                         (= :path-blocked ok) [old-v old-v]
+                         ok (do (notify-watches! this old-h nh)
+                            [old-v (wrap-at store nh)])
+                         :else (recur))))))
        (swapVals [this f a b args]
                  (loop []
                    (let [old-h (rs/root store)
                          old-v (wrap-at store old-h)
                          new-v (apply f old-v a b args)
                          nh (value->root-hash store new-v)]
-                     (case (rs/cas-root! store old-h nh)
-                     ;; IAtom2 demands a vector; when blocked nothing changes.
-                     :path-blocked [old-v old-v]
-                     true
-                       (do (notify-watches! this old-h nh)
-                           [old-v (wrap-at store nh)])
-                       (recur)))))
+                     (let [ok (rs/cas-root! store old-h nh)]
+                       ;; IAtom2 demands a vector; when blocked nothing changes.
+                       (cond
+                         (= :path-blocked ok) [old-v old-v]
+                         ok (do (notify-watches! this old-h nh)
+                            [old-v (wrap-at store nh)])
+                         :else (recur))))))
 
        Object
        (toString [this]
@@ -241,6 +241,8 @@
 
 (defn ref-reset!
   "Unconditionally set the root to Dacite value v (or nil). Returns the new value.
+   On a lens whose path runs into a leaf it returns :path-blocked, and
+   nothing changes.
 
    Local-only. On a remote rooted store this throws — use `ref-cas!` (seed
    from nil) or `ref-swap!` (shared update)."
@@ -254,7 +256,8 @@
           (wrap-at st nh)))))
 
 (defn ref-swap-info!
-  "Like `ref-swap!`, but returns {:value new :retries n}.
+  "Like `ref-swap!`, but returns {:value new :retries n}. On a lens whose
+   path runs into a leaf, :value is :path-blocked and nothing changes.
 
    `retries` is how many times CAS failed and f was re-applied on a
    newer root — the conflict UX for a shared remote root."
@@ -264,13 +267,13 @@
        (let [old-h (rs/root st)
              old-v (wrap-at st old-h)
              new-v (f old-v)
-             nh (value->root-hash st new-v)]
-         (case (rs/cas-root! st old-h nh)
-           :path-blocked {:value :path-blocked :retries retries}
-           true
-           (do (notify-watches! r old-h nh)
-               {:value (wrap-at st nh) :retries retries})
-           (recur (inc retries)))))))
+             nh (value->root-hash st new-v)
+             ok (rs/cas-root! st old-h nh)]
+         (cond
+           (= :path-blocked ok) {:value :path-blocked :retries retries}
+           ok (do (notify-watches! r old-h nh)
+                  {:value (wrap-at st nh) :retries retries})
+           :else (recur (inc retries)))))))
   ([r f a]
    (ref-swap-info! r (fn [v] (f v a))))
   ([r f a b]
@@ -280,7 +283,9 @@
 
 (defn ref-swap!
   "Apply f to the current root value (and optional args), CAS-retrying until
-   success. f must return a Dacite value or nil. Returns the new value."
+   success. f must return a Dacite value or nil. Returns the new value.
+   On a lens whose path runs into a leaf it returns :path-blocked, and
+   nothing changes."
   ([r f]
    (:value (ref-swap-info! r f)))
   ([r f a]
@@ -292,7 +297,8 @@
 
 (defn ref-cas!
   "Compare-and-set at the value level. expected and new are Dacite values or nil.
-   Returns true on success."
+   Returns true on success, false on conflict. On a lens whose path runs
+   into a leaf it returns :path-blocked, and nothing changes."
   [r expected new]
   (let [st (ref-store r)
         eh (value->root-hash st expected)

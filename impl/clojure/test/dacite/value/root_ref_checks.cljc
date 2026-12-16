@@ -13,6 +13,7 @@
 
    `is` is `dacite.store.check`."
   (:require [dacite.host :as host]
+            [dacite.rooted :as rooted]
             [dacite.store :as store]
             [dacite.store.check :refer [is]]
             [dacite.value :as v]
@@ -89,9 +90,79 @@
     (is (= (v/store-of r) rs))
     (is (= rs (v/dacite-store v)))))
 
+(defn blocked-swap-does-not-fire-watches
+  "A swap on a lens whose path runs into a leaf returns :path-blocked,
+   changes nothing, and does not notify watches."
+  [_]
+  (let [rs (store/mem)
+        r  (v/root rs)
+        _  (v/cas! r nil (v/map r "a" 32))
+        lb (v/root (store/lens rs ["a" "b"]))
+        seen (atom [])
+        before (store/root rs)]
+    (v/add-watch lb :w (fn [& _] (swap! seen conj :fired)))
+    (is (= :path-blocked (v/swap! lb (fn [_] (v/i64 rs 1)))))
+    (is (= :path-blocked (:value (v/swap-info! lb (fn [_] (v/i64 rs 1))))))
+    #?(:clj (do (is (= :path-blocked (swap! lb (fn [_] (v/i64 rs 1)))))
+                (is (= [nil nil] (swap-vals! lb (fn [_] (v/i64 rs 1)))))))
+    (is (empty? @seen))
+    (is (= before (store/root rs)))
+    ;; A real change still notifies.
+    (is (true? (v/cas! r (v/deref r) (v/map r "a" (v/map r "b" 1)))))
+    (is (true? (v/cas! lb (v/deref lb) (v/i64 rs 2))))
+    (is (= 1 (count @seen)))))
+
+(defn- truthy-cas-store
+  "Wraps rooted store `rs`. Its -cas-root! does the CAS, but reports
+   success as :ok, a truthy value that is not `true`. After `limit` calls
+   it throws, so a swap loop that misses the truthy success fails the
+   test instead of hanging it."
+  [rs calls limit]
+  (reify
+    rooted/IRoot
+    (-root [_] (rooted/root rs))
+    (-cas-root! [_ expected new]
+      (swap! calls inc)
+      (cond
+        (> @calls limit) (throw (ex-info "swap did not accept a truthy CAS result" {:calls @calls}))
+        (rooted/cas-root! rs expected new) :ok
+        :else false))
+    (-set-root! [_ new] (rooted/set-root! rs new))
+
+    store/IStore
+    (s-get [_ h] (store/s-get rs h))
+    (s-put [_ h value] (store/s-put rs h value))
+    (s-has? [_ h] (store/s-has? rs h))
+    (s-delete [_ h] (store/s-delete rs h))
+    (s-reset [_] (store/s-reset rs))))
+
+(defn swap-accepts-truthy-cas-result
+  "A store whose -cas-root! returns a truthy value other than true still
+   counts as success: swap finishes after one CAS."
+  [_]
+  (let [rs (store/mem)
+        calls (atom 0)
+        r (v/root (truthy-cas-store rs calls 5))
+        seen (atom 0)]
+    (v/add-watch r :w (fn [& _] (swap! seen inc)))
+    (is (= (host/->i64 1) (v/realize (v/swap! r (fn [_] (v/i64 rs 1))))))
+    (is (= 1 @calls))
+    (is (= 1 @seen))
+    (is (= (host/->i64 1) (v/realize (v/deref r))))
+    #?(:clj (do (reset! calls 0)
+                (is (= (host/->i64 2) (v/realize (swap! r (fn [_] (v/i64 rs 2))))))
+                (is (= 1 @calls))
+                (reset! calls 0)
+                (let [[old new] (swap-vals! r (fn [_] (v/i64 rs 3)))]
+                  (is (= (host/->i64 2) (v/realize old)))
+                  (is (= (host/->i64 3) (v/realize new))))
+                (is (= 1 @calls))))))
+
 (def checks
   {"via-uses-peer-store" via-uses-peer-store
    "via-accepts-istore" via-accepts-istore
    "root-ref-reset-swap-deref" root-ref-reset-swap-deref
    "root-ref-cas-and-watch" root-ref-cas-and-watch
-   "root-ref-is-store-carrier" root-ref-is-store-carrier})
+   "root-ref-is-store-carrier" root-ref-is-store-carrier
+   "blocked-swap-does-not-fire-watches" blocked-swap-does-not-fire-watches
+   "swap-accepts-truthy-cas-result" swap-accepts-truthy-cas-result})

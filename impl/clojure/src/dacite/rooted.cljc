@@ -124,7 +124,8 @@
   (-root [this]
     "Current root hash, or nil if unset.")
   (-cas-root! [this expected new]
-    "Compare-and-set the root. Returns true on success.")
+    "Compare-and-set the root. Returns true on success, false on conflict.
+     A lens whose path runs into a leaf returns :path-blocked instead.")
   (-set-root! [this new]
     "Unconditional set. Local convenience — remote implementations throw."))
 
@@ -275,20 +276,24 @@
    expected by value (including nil) — hash vectors compare with `=`, not
    identity, so this is safe for hex round-trips and language ports.
    Persists via the root cell (local) or the server CAS (remote).
-   Returns true on success, false on conflict."
+   Returns true on success, false on conflict. On a lens whose path runs
+   into a leaf it returns :path-blocked, and nothing changes."
   [rs expected new]
   (-cas-root! rs expected new))
 
 (defn set-root!
   "Unconditionally set the root (local convenience). Not offered for
    remote stores under concurrency — those implementations throw.
-   Use cas-root! instead."
+   Use cas-root! instead. Returns the new root. On a lens whose path runs
+   into a leaf it returns :path-blocked, and nothing changes."
   [rs new]
   (-set-root! rs new))
 
 (defn update-root!
   "Apply f to the current root (and optional args), CAS-retrying until
-   success. Returns the new root. Client-side convenience over cas-root!."
+   success. Returns the new root. Client-side convenience over cas-root!.
+   On a lens whose path runs into a leaf it returns :path-blocked, and
+   nothing changes."
   [rs f & args]
   (loop []
     (let [old (root rs)
