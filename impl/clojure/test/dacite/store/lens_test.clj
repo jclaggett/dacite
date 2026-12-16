@@ -55,6 +55,21 @@
 (deftest file-backed-disjoint-lenses
   (run-check "file-backed-disjoint-lenses"))
 
+(deftest blocked-read-is-nil
+  (run-check "blocked-read-is-nil"))
+
+(deftest blocked-write-returns-path-blocked-and-keeps-document
+  (run-check "blocked-write-returns-path-blocked-and-keeps-document"))
+
+(deftest blocked-nested-path
+  (run-check "blocked-nested-path"))
+
+(deftest nil-write-dissocs-key
+  (run-check "nil-write-dissocs-key"))
+
+(deftest missing-path-write-still-creates-maps
+  (run-check "missing-path-write-still-creates-maps"))
+
 ;; JVM only. See the namespace docstring.
 
 (deftest concurrent-disjoint-cas

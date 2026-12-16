@@ -12,7 +12,13 @@
    vector as the document root.
 
    Not an HTTP path. Over a remote store the lens still CASes the
-   document hash."
+   document hash.
+
+   A path that runs into a leaf (a value the path cannot go through or
+   write into, such as a scalar inside a map, with more keys after it) reads as nil, like a
+   missing path. A write there, `cas-root!` or `set-root!`, returns
+   `:path-blocked` and leaves the document unchanged. See
+   docs/design/roots.md, section Paths."
   (:require [dacite.rooted :as rs]
             [dacite.store :as store]
             [dacite.value :as v]))
@@ -90,6 +96,48 @@
       (nil? doc-v) (v/hash (nest st path new-v))
       :else (v/hash (v/assoc-in doc-v path new-v)))))
 
+(def path-blocked
+  "Result of a lens write whose path runs into a leaf."
+  :path-blocked)
+
+(defn- blocked-write?
+  "True when writing at `path` under document `doc` would run into a leaf:
+   some value on the way is not a map or a vector, a vector is addressed
+   by a key it cannot take, or (for a delete) the parent of the last key
+   is a vector, since `dissoc` needs a map. A missing key or a nil
+   document is not blocked: writes create missing maps there."
+  [doc path dissoc?]
+  (boolean
+   (when (and doc (seq path))
+     (loop [cur doc
+            ks (seq path)]
+       (let [k (first ks)
+             more (next ks)
+             t (v/type cur)
+             idx? (and (integer? k) (not (neg? k)))]
+         (if more
+           (cond
+             (= "map" t)
+             (when-let [nxt (v/get cur k)]
+               (recur nxt more))
+
+             (= "vector" t)
+             (if (and idx? (< k (v/count cur)))
+               (recur (v/nth cur k) more)
+               true)
+
+             :else true)
+           (cond
+             (= "map" t) false
+             (= "vector" t) (or dissoc?
+                                (not (and idx? (<= k (v/count cur)))))
+             :else true)))))))
+
+(defn- blocked-at?
+  "True when a write of `new-h` at the lens `path` runs into a leaf."
+  [st doc-h path new-h]
+  (blocked-write? (wrap st doc-h) path (nil? new-h)))
+
 (defn- validate!
   [this v]
   (when-let [vf (some-> this :validator deref)]
@@ -109,19 +157,24 @@
 (defn- swap-loop [this f args]
   (loop []
     (let [old (rs/-root this)
-          new (validate! this (apply-f f old args))]
-      (if (rs/-cas-root! this old new)
-        new
-        (recur)))))
+          new (validate! this (apply-f f old args))
+          ok (rs/-cas-root! this old new)]
+      (cond
+        (= path-blocked ok) path-blocked
+        ok new
+        :else (recur)))))
 
 #_{:clj-kondo/ignore [:unused-private-var]}
 (defn- swap-vals-loop [this f args]
   (loop []
     (let [old (rs/-root this)
-          new (validate! this (apply-f f old args))]
-      (if (rs/-cas-root! this old new)
-        (vector old new)
-        (recur)))))
+          new (validate! this (apply-f f old args))
+          ok (rs/-cas-root! this old new)]
+      (cond
+        ;; IAtom2 demands a vector; when blocked nothing changes.
+        (= path-blocked ok) (vector old old)
+        ok (vector old new)
+        :else (recur)))))
 
 (defn- maybe-watch-parent!
   "Fan document-root watches into nested-hash watches. No-op on remotes
@@ -146,17 +199,20 @@
   (-cas-root! [this expected new]
     (validate! this new)
     (if (= expected new)
-      (let [cur (nested-hash base (rs/root base) path)]
-        (= expected cur))
+      (let [doc-h (rs/root base)]
+        (if (= expected (nested-hash base doc-h path))
+          (if (blocked-at? base doc-h path new) path-blocked true)
+          false))
       (loop []
         (let [doc-h (rs/root base)
               cur (nested-hash base doc-h path)]
-          (if (not= expected cur)
-            false
-            (let [doc-h' (install-at base doc-h path new)]
-              (if (rs/cas-root! base doc-h doc-h')
-                true
-                (recur))))))))
+          (cond
+            (not= expected cur) false
+            (blocked-at? base doc-h path new) path-blocked
+            :else (let [doc-h' (install-at base doc-h path new)]
+                    (if (rs/cas-root! base doc-h doc-h')
+                      true
+                      (recur))))))))
 
   (-set-root! [this new]
     (validate! this new)
@@ -164,11 +220,13 @@
     (when-not (contains? base :cell)
       (rs/-set-root! base new))
     (loop []
-      (let [doc-h (rs/root base)
-            doc-h' (install-at base doc-h path new)]
-        (if (or (= doc-h doc-h') (rs/cas-root! base doc-h doc-h'))
-          new
-          (recur)))))
+      (let [doc-h (rs/root base)]
+        (if (blocked-at? base doc-h path new)
+          path-blocked
+          (let [doc-h' (install-at base doc-h path new)]
+            (if (or (= doc-h doc-h') (rs/cas-root! base doc-h doc-h'))
+              new
+              (recur)))))))
 
   store/IStore
   (s-get [_ h] (store/s-get base h))
@@ -206,10 +264,12 @@
 
        clojure.lang.IAtom
        (compareAndSet [this expected new]
-                      (rs/-cas-root! this expected new))
+                      ;; IAtom demands a boolean: blocked is false here.
+                      ;; Use cas-root! to see :path-blocked.
+                      (true? (rs/-cas-root! this expected new)))
        (reset [this new]
-              (rs/-set-root! this new)
-              new)
+              (let [r (rs/-set-root! this new)]
+                (if (= path-blocked r) r new)))
        (swap [this f] (swap-loop this f []))
        (swap [this f arg] (swap-loop this f [arg]))
        (swap [this f arg1 arg2] (swap-loop this f [arg1 arg2]))
@@ -218,9 +278,11 @@
 
        clojure.lang.IAtom2
        (resetVals [this new]
-                  (let [old (rs/-root this)]
-                    (rs/-set-root! this new)
-                    (vector old new)))
+                  ;; IAtom2 demands a vector; when blocked nothing
+                  ;; changes, so both are the old root.
+                  (let [old (rs/-root this)
+                        r (rs/-set-root! this new)]
+                    (if (= path-blocked r) (vector old old) (vector old r))))
        (swapVals [this f] (swap-vals-loop this f []))
        (swapVals [this f arg] (swap-vals-loop this f [arg]))
        (swapVals [this f arg1 arg2] (swap-vals-loop this f [arg1 arg2]))

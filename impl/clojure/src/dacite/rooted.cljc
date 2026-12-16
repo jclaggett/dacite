@@ -292,10 +292,12 @@
   [rs f & args]
   (loop []
     (let [old (root rs)
-          new (apply f old args)]
-      (if (cas-root! rs old new)
-        new
-        (recur)))))
+          new (apply f old args)
+          ok (cas-root! rs old new)]
+      (cond
+        (= :path-blocked ok) :path-blocked
+        ok new
+        :else (recur)))))
 
 (defn add-root-watch
   "Register watch fn of (fn [k rs old new]). Returns rs."
