@@ -31,6 +31,12 @@
 (deftest root-ref-is-store-carrier
   (run-check "root-ref-is-store-carrier"))
 
+(deftest blocked-swap-does-not-fire-watches
+  (run-check "blocked-swap-does-not-fire-watches"))
+
+(deftest swap-accepts-truthy-cas-result
+  (run-check "swap-accepts-truthy-cas-result"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

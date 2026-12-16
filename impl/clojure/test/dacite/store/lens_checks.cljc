@@ -181,6 +181,88 @@
       (finally
         ((:rm-rf env) dir)))))
 
+(defn- doc-hash
+  "The document root hash."
+  [rs]
+  (s/root rs))
+
+(defn blocked-read-is-nil
+  "A path that runs into a leaf reads as nil, like a missing path."
+  [_]
+  (let [rs (s/mem)
+        r (v/root rs)]
+    (v/cas! r nil (v/map r "a" 32 "b" (v/map r "c" 1)))
+    (is (nil? (s/root (s/lens rs ["a" "b"]))))
+    (is (nil? (s/root (s/lens rs ["a" "b" "c"]))))
+    (is (nil? (s/root (s/lens rs ["zz"]))))
+    (is (nil? (deref* (v/root (s/lens rs ["a" "b"])))))))
+
+(defn blocked-write-returns-path-blocked-and-keeps-document
+  [_]
+  (let [rs (s/mem)
+        r (v/root rs)
+        _ (v/cas! r nil (v/map r "a" 32))
+        l (s/lens rs ["a" "b"])
+        before (doc-hash rs)
+        x (v/i64 rs 42)]
+    (is (= :path-blocked (s/cas-root! l nil (v/hash x))))
+    (is (= :path-blocked (s/cas-root! l nil nil)))
+    (is (= :path-blocked (s/set-root! l (v/hash x))))
+    (is (= :path-blocked (s/set-root! l nil)))
+    (is (= :path-blocked (v/cas! (v/root l) nil x)))
+    (is (= :path-blocked (v/swap! (v/root l) (fn [_] x))))
+    (is (= before (doc-hash rs)))
+    (is (= (host/->i64 32) (v/realize (deref* (v/root (s/lens rs ["a"]))))))
+    ;; A stale expectation is still an ordinary mismatch.
+    (is (false? (s/cas-root! l (v/hash x) (v/hash x))))))
+
+(defn blocked-nested-path
+  "A nested lens whose combined path runs into a leaf is blocked too."
+  [_]
+  (let [rs (s/mem)
+        r (v/root rs)
+        _ (v/cas! r nil (v/map r "a" (v/map r "b" 7)))
+        l (s/lens (s/lens rs ["a"]) ["b" "c"])
+        before (doc-hash rs)]
+    (is (nil? (s/root l)))
+    (is (= :path-blocked (s/cas-root! l nil (v/hash (v/i64 rs 1)))))
+    (is (= before (doc-hash rs)))
+    ;; Through a scalar element of a vector.
+    (v/cas! r (deref* r) (v/map r "v" (v/vector r 1 2)))
+    (let [before (doc-hash rs)
+          lv (s/lens rs ["v" 1 "x"])]
+      (is (nil? (s/root lv)))
+      (is (= :path-blocked (s/cas-root! lv nil (v/hash (v/i64 rs 1)))))
+      (is (= before (doc-hash rs))))))
+
+(defn nil-write-dissocs-key
+  "Q7: a write of nil removes the key, like dissoc."
+  [_]
+  (let [rs (seed-ab)
+        la (s/lens rs ["a"])]
+    (is (true? (s/cas-root! la (s/root la) nil)))
+    (is (nil? (s/root la)))
+    (let [doc (deref* (v/root rs))]
+      (is (false? (v/contains? doc "a")))
+      (is (= (host/->i64 2) (v/realize (v/get doc "b"))))))
+  (let [rs (s/mem)
+        r (v/root rs)
+        _ (v/cas! r nil (v/map r "m" (v/map r "k" 1 "j" 2)))
+        l (s/lens rs ["m" "k"])]
+    (is (nil? (s/set-root! l nil)))
+    (let [m (v/get (deref* (v/root rs)) "m")]
+      (is (false? (v/contains? m "k")))
+      (is (= (host/->i64 2) (v/realize (v/get m "j")))))))
+
+(defn missing-path-write-still-creates-maps
+  [_]
+  (let [rs (seed-ab)
+        l (s/lens rs ["x" "y"])
+        x (v/i64 rs 5)]
+    (is (nil? (s/root l)))
+    (is (true? (s/cas-root! l nil (v/hash x))))
+    (is (= (v/hash x) (s/root l)))))
+
 (def checks
   {"empty-path-is-identity" empty-path-is-identity
    "nested-lens-concatenates-path" nested-lens-concatenates-path
@@ -193,4 +275,9 @@
    "vector-index-path" vector-index-path
    "dacite-vector-path-matches-host-seq" dacite-vector-path-matches-host-seq
    "dacite-value-as-map-key" dacite-value-as-map-key
-   "file-backed-disjoint-lenses" file-backed-disjoint-lenses})
+   "file-backed-disjoint-lenses" file-backed-disjoint-lenses
+   "blocked-read-is-nil" blocked-read-is-nil
+   "blocked-write-returns-path-blocked-and-keeps-document" blocked-write-returns-path-blocked-and-keeps-document
+   "blocked-nested-path" blocked-nested-path
+   "nil-write-dissocs-key" nil-write-dissocs-key
+   "missing-path-write-still-creates-maps" missing-path-write-still-creates-maps})

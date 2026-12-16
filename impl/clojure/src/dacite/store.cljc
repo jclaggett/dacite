@@ -376,7 +376,9 @@
        ((rooted-var 'root) rs))
 
      (defn cas-root!
-       "Compare-and-set the root hash. Returns true on success."
+       "Compare-and-set the root hash. Returns true on success, false on
+       conflict. On a lens whose path runs into a leaf it returns
+       :path-blocked, and nothing changes."
        [rs expected new]
        ((rooted-var 'cas-root!) rs expected new))
 
