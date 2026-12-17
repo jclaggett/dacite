@@ -272,11 +272,7 @@ Not painting into a corner: the authorizer hook (with the path), signed records 
 
 ## Open questions
 
-1. **Naming.** Rename Stores and Rooted Stores? Ideas: "Dacite Cache" vs "Dacite Refs/Roots". Grok Bot suggested "Memory" over "Cache", since cache implies discardable, and "Root" over "Ref", since there is one. Not decided.
 2. **Key management and distribution.** How does a writer get its key, and how do watchers learn which keys to trust?
-3. **Cross-process watch.** Polling or a file watcher, when two processes share one LMDB or file memory?
-4. **Where `seq` lives.** In the signed record, chosen by the writer, or assigned by the slot? And what does `seq` in a compare-and-set request mean?
-6. **Trusted peer.** Confirm the proposed rule: trusted means signed by a key the authorizer accepts for that root.
 8. **Old suggest questions.** May the server pull the new value from a peer other than the caller? Must the caller stay connected during the pull? What survives a roots-channel close? These return with remote compare-and-set.
 
 Answered or deferred:
@@ -284,10 +280,14 @@ Answered or deferred:
 - Old 1 (named slot or single root): single root, Dec 15. Paths reach names inside it, Dec 16.
 - Old 2 (signed answers, so a root can be relayed): yes, signed root records, Dec 15.
 - Old 3 to 7 (suggest flow): deferred Dec 15, returned Dec 16 as signed path compare-and-set.
-- 5 (the reserved slot): inside the content memory. Jonathan, Dec 16. *Changed Dec 17:* the slot key is `"root"`, not the zero key, so the rule that rejected a put hashing to zero is gone. The reserved-slot PR keeps the slot from GC, `retain-inner!`, LRU eviction and peer serving.
+- 5 (the reserved slot): inside the content memory. Jonathan, Dec 16. *Changed Dec 17:* the slot key is `"root"`, not the zero key, so the rule that rejected a put hashing to zero is gone. The reserved-slot PR keeps the slot from GC, `retain-inner!`, and LRU eviction. No peer request can name the slot, since a peer request names a 32-byte hash.
 - 7 (deleting at a path): yes. A compare-and-set with new nil removes the key, like `dissoc` in lenses. Jonathan, Dec 16.
 - Blocked lens writes: `reset!` and `swap!` on a lens whose path runs into a leaf return `:path-blocked`, as PR #103 does. Jonathan, Dec 16.
 - Missing intermediate maps: a path compare-and-set with old nil creates them, following the lens pattern. Decided later on Dec 16. Jonathan noted we can change our minds later.
+- 1 (naming): "Dacite Store" becomes "Dacite Memory", and "Dacite Rooted Store" becomes "Dacite Root" (Jonathan is open to other options for the second). Jonathan, Dec 17. Renaming is out of scope for the dsync slice, so this note and the code keep the current names.
+- 3 (cross-process watch): out of scope for the dsync slice. Jonathan, Dec 17.
+- 4 (where `seq` lives): the writer picks `seq`, inside the signed record. Jonathan, Dec 17. The slot accepts a record only if its `seq` is strictly greater than the stored `seq`.
+- 6 (trusted peer): yes. Trusted means signed by a key the authorizer accepts for that root. Jonathan, Dec 17.
 
 ## Where this connects
 

@@ -108,6 +108,7 @@ These files are shared source, and they still branch on the host. They are
 | Namespace | Class | File | Rationale |
 |-----------|-------|------|-----------|
 | `bench-ops` | `host` | `impl/clojure/dev/bench_ops.cljc` | Dev timings. `System/nanoTime` and `js/performance.now`, plus byte arrays. |
+| `dacite.crypto.ed25519` | `host` | `impl/clojure/src/dacite/crypto/ed25519.cljc` | Ed25519 signatures for signed root records. `java.security` on the JVM and Node `crypto` on nbb, behind reader conditionals. |
 | `dacite.cache` | `host` | `impl/clojure/src/dacite/cache.cljc` | LRU: `LinkedHashMap` on the JVM, a JS `Map` on ClojureScript. |
 | `dacite.examples.browser` | `host` | `impl/clojure/src/dacite/examples/browser.cljc` | Value Browser URI. The host is a name. The fragment is `urn:dacite:<hex>`. No HTTP path. `same-host?` compares relay and page URLs (loopback names are one host). |
 | `dacite.examples.config` | `host` | `impl/clojure/src/dacite/examples/config.cljc` | Config example. `Long/parseLong` and `js/parseInt`, and a JVM watch loop. |
@@ -127,6 +128,7 @@ These files are shared source, and they still branch on the host. They are
 | `dacite.peer.responder` | `host` | `impl/clojure/src/dacite/peer/responder.cljc` | Peer responder. Same host clock split as the client. |
 | `dacite.peer.transport.mem` | `host` | `impl/clojure/src/dacite/peer/transport/mem.cljc` | In-memory transport. Catches `Throwable` or `:default`. Requires `dacite.wire.binary`. |
 | `dacite.peer.verify` | `host` | `impl/clojure/src/dacite/peer/verify.cljc` | Item checks. `clojure.lang.ExceptionInfo` or `ExceptionInfo`. |
+| `dacite.roots.record` | `host` | `impl/clojure/src/dacite/roots/record.cljc` | Signed root record: shape, signing bytes, verification, and the signed slot compare-and-set. Reader-conditional bytes and `BigInt`. Requires `dacite.crypto.ed25519`, `dacite.store`, `dacite.store.slot`, and `dacite.wire.binary`. |
 | `dacite.rooted` | `host` | `impl/clojure/src/dacite/rooted.cljc` | Root cell. `clojure.java.io`, Node `fs`, and JVM `clojure.lang` ref interfaces. |
 | `dacite.store` | `host` | `impl/clojure/src/dacite/store.cljc` | `IStore` and the memory store, plus futures, JS promises, and backend constructors loaded with `requiring-resolve`. |
 | `dacite.store.bound` | `host` | `impl/clojure/src/dacite/store/bound.cljc` | Literal-size bound. Catches `clojure.lang.ExceptionInfo` or the CLJS default. |
