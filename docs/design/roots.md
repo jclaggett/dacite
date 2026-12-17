@@ -285,6 +285,9 @@ Answered or deferred:
 - Old 1 (named slot or single root): single root, Dec 15. Paths reach names inside it, Dec 16.
 - Old 2 (signed answers, so a root can be relayed): yes, signed root records, Dec 15.
 - Old 3 to 7 (suggest flow): deferred Dec 15, returned Dec 16 as signed path compare-and-set.
+- 5 (the reserved slot): inside the content memory, under the zero key. Jonathan, Dec 16. Built by the reserved-slot PR: a put that names the zero key is rejected, and the slot is kept from GC, `retain-inner!`, LRU eviction and peer serving.
+- 7 (deleting at a path): yes. A compare-and-set with new nil removes the key, like `dissoc` in lenses. Jonathan, Dec 16.
+- Blocked lens writes: `reset!` and `swap!` on a lens whose path runs into a leaf return `:path-blocked`, as PR #103 does. Jonathan, Dec 16.
 - Missing intermediate maps: a path compare-and-set with old nil creates them, following the lens pattern. Decided later on Dec 16. Jonathan noted we can change our minds later.
 
 ## Where this connects
