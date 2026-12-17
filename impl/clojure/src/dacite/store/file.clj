@@ -80,41 +80,44 @@
         (throw (store/store-format-mismatch (.getPath dir) nil))
         (spit tag-file (str store/store-format "\n"))))))
 
-(defn- slot-file? [^File f]
-  (= (.getName f) (str store/slot-zero-hex ".edn")))
+(def ^:private slot-file-name
+  "The reserved root slot lives in `{base}/ROOT.edn`, at the top of the
+   store directory, outside the ab/cd/<hex>.edn layout of content."
+  "ROOT.edn")
+
+(defn- content-file?
+  "True for a content entry file: an .edn file that is not the slot."
+  [^File f]
+  (and (.isFile f) (.endsWith (.getName f) ".edn")
+       (not= (.getName f) slot-file-name)))
 
 (defrecord FileStore [base-dir]
   store/IStore
   (s-get [_ h]
     (store/completed
-     (when-not (store/slot-zero-key? h)
-       (let [f (hash->path base-dir h)]
-         (when (.exists f)
-           (read-edn (slurp f)))))))
+     (let [f (hash->path base-dir h)]
+       (when (.exists f)
+         (read-edn (slurp f))))))
 
   (s-put [this h value]
-    (store/reject-slot-put! h)
     (let [f (hash->path base-dir h)]
       (ensure-parent-dirs f)
       (spit f (pr-str (tag-byte-arrays value)))
       (store/completed this)))
 
   (s-has? [_ h]
-    (store/completed (and (not (store/slot-zero-key? h))
-                          (.exists (hash->path base-dir h)))))
+    (store/completed (.exists (hash->path base-dir h))))
 
   (s-delete [this h]
-    (when-not (store/slot-zero-key? h)
-      (let [f (hash->path base-dir h)]
-        (when (.exists f)
-          (.delete f))))
+    (let [f (hash->path base-dir h)]
+      (when (.exists f)
+        (.delete f)))
     (store/completed this))
 
   (s-reset [this]
     ;; The reserved slot stays.
     (doseq [^File f (file-seq base-dir)
-            :when (and (.isFile f) (.endsWith (.getName f) ".edn")
-                       (not (slot-file? f)))]
+            :when (content-file? f)]
       (.delete f))
     (store/completed this))
 
@@ -123,10 +126,9 @@
     ;; Filenames are the hashes. Node files that are kept are not read.
     (let [removed (volatile! 0)]
       (doseq [^File f (file-seq base-dir)
-              :when (and (.isFile f) (.endsWith (.getName f) ".edn"))
+              :when (content-file? f)
               :let [hex (subs (.getName f) 0 64)]
-              :when (and (not (contains? live hex))
-                         (not= hex store/slot-zero-hex))]
+              :when (not (contains? live hex))]
         (.delete f)
         (vswap! removed inc))
       (store/completed {:removed @removed})))
@@ -134,7 +136,7 @@
   store/ILocalStats
   (local-stats [this]
     (let [files (filterv (fn [^File f]
-                           (and (.isFile f) (.endsWith (.getName f) ".edn")))
+                           (content-file? f))
                          (file-seq base-dir))]
       (store/completed
        (reduce (fn [acc ^File f]
@@ -148,7 +150,7 @@
                files)))))
 
 ;; =============================================================================
-;; Reserved root slot (the zero key)
+;; Reserved root slot (the key "root")
 ;; =============================================================================
 
 
@@ -176,17 +178,16 @@
            ~@body)))))
 
 (defn- read-slot [^File base-dir]
-  (let [f (hash->path base-dir (store/hex->hash store/slot-zero-hex))]
+  (let [f (io/file base-dir slot-file-name)]
     (when (.exists f)
       (:slot (read-edn (slurp f))))))
 
 (defn- write-slot! [^File base-dir v]
-  (let [f (hash->path base-dir (store/hex->hash store/slot-zero-hex))
+  (let [f (io/file base-dir slot-file-name)
         tmp (File. (str (.getPath f) ".tmp"))]
     (if (nil? v)
       (when (.exists f) (.delete f))
-      (do (ensure-parent-dirs f)
-          (spit tmp (pr-str (tag-byte-arrays {:slot v})))
+      (do (spit tmp (pr-str (tag-byte-arrays {:slot v})))
           (java.nio.file.Files/move (.toPath tmp) (.toPath f)
                                    (into-array java.nio.file.CopyOption
                                                [java.nio.file.StandardCopyOption/REPLACE_EXISTING

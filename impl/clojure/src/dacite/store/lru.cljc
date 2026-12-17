@@ -36,31 +36,23 @@
   [{:keys [by-tick]}]
   (when-let [[_ k] (first by-tick)] k))
 
-
-(defn- slot-key
-  "The reserved slot's map key."
-  []
-  (store/mkey (store/hex->hash store/slot-zero-hex)))
-
 (defn- content-count
   "Entries other than the reserved slot. The slot does not count toward
    the capacity, and it is never in `order`, so it is never a victim."
   [data]
   (cond-> (count @data)
-    (contains? @data (slot-key)) dec))
+    (contains? @data store/slot-key) dec))
 
 (defrecord LruStore [capacity data order]
   store/IStore
   (s-get [_ h]
     (let [k (store/mkey h)]
       (store/completed
-       (when-not (store/slot-zero-key? h)
-         (when-let [v (get @data k)]
-           (swap! order touch-order k)
-           v)))))
+       (when-let [v (get @data k)]
+         (swap! order touch-order k)
+         v))))
 
   (s-put [this h value]
-    (store/reject-slot-put! h)
     (let [k (store/mkey h)
           new-key? (not (contains? @data k))]
       (when (and new-key? (pos? capacity) (>= (content-count data) capacity))
@@ -72,21 +64,18 @@
     (store/completed this))
 
   (s-has? [_ h]
-    (store/completed (and (not (store/slot-zero-key? h))
-                          (contains? @data (store/mkey h)))))
+    (store/completed (contains? @data (store/mkey h))))
 
   (s-delete [this h]
-    (when-not (store/slot-zero-key? h)
-      (let [k (store/mkey h)]
-        (swap! data dissoc k)
-        (swap! order drop-order k)))
+    (let [k (store/mkey h)]
+      (swap! data dissoc k)
+      (swap! order drop-order k))
     (store/completed this))
 
   (s-reset [this]
     ;; The reserved slot stays.
-    (let [slot (slot-key)]
-      (swap! data #(select-keys % [slot]))
-      (reset! order empty-order))
+    (swap! data #(select-keys % [store/slot-key]))
+    (reset! order empty-order)
     (store/completed this))
 
   store/ISweep
@@ -96,7 +85,7 @@
     (let [drop (filterv (fn [k]
                           (let [hex (if (string? k) k (store/hash->hex k))]
                             (and (not (contains? live hex))
-                                 (not= hex store/slot-zero-hex))))
+                                 (not= k store/slot-key))))
                         (keys @data))]
       (doseq [k drop]
         (swap! data dissoc k)
@@ -112,9 +101,9 @@
 (extend-type LruStore
   store/ISlot
   (-slot-id [this] (:data this))
-  (-slot-get [this] (get @(:data this) (slot-key)))
+  (-slot-get [this] (get @(:data this) store/slot-key))
   (-slot-cas! [this expected new]
-    (let [k (slot-key)
+    (let [k store/slot-key
           [before _] (swap-vals! (:data this)
                                  (fn [m]
                                    (if (= expected (get m k))

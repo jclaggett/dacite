@@ -154,8 +154,7 @@
   []
   (let [capacity 4
         s (lru/lru-store capacity)
-        h (fn [k] [k 0 0 1])
-        ;; Keys [k 0 0 1]: [0 0 0 0] is the reserved root slot, which a put rejects.
+        h (fn [k] [k 0 0 0])
         ;; A fixed walk: puts past the capacity, re-puts, gets of present and
         ;; evicted keys, and deletes.
         ops (take 300 (map (fn [i]

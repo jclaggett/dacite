@@ -120,19 +120,34 @@
       (.commit txn))
     (store/completed st)))
 
+;; =============================================================================
+;; Reserved root slot (the key "root")
+;; =============================================================================
+;; Stored in the content DB under the 4-byte text key "root", as UTF-8 EDN
+;; {:slot v}. Content keys are 32 bytes, so the two never meet: ordinary
+;; reads look up 32-byte keys only, and sweeps and stats skip other keys.
+
+(defn- slot-key-buf []
+  (string-meta-key store/slot-key))
+
+(defn- slot-decode [^ByteBuffer buf]
+  (when buf
+    (:slot (wire/read-edn (String. (bb->bytes buf) "UTF-8")))))
+
+(defn- slot-encode [v]
+  (bytes->direct-bb (.getBytes ^String (wire/write-edn {:slot v}) "UTF-8")))
+
 (defrecord LmdbStore [^Env env ^Dbi db]
   java.io.Closeable
   (close [_] (.close env))
   store/IStore
   (s-get [_ h]
     (store/completed
-     (when-not (store/slot-zero-key? h)
-       (with-open [txn (.txnRead env)]
-         (when-let [buf (.get db txn (hash->lmdb-key h))]
-           (lmdb-val->entry h buf))))))
+     (with-open [txn (.txnRead env)]
+       (when-let [buf (.get db txn (hash->lmdb-key h))]
+         (lmdb-val->entry h buf)))))
 
   (s-put [this h value]
-    (store/reject-slot-put! h)
     (let [^ByteBuffer k (hash->lmdb-key h)
           ^ByteBuffer v (entry->lmdb-val value)]
       (with-open [txn (.txnWrite env)]
@@ -142,26 +157,24 @@
 
   (s-has? [_ h]
     (store/completed
-     (and (not (store/slot-zero-key? h))
-          (with-open [txn (.txnRead env)]
-            (some? (.get db txn (hash->lmdb-key h)))))))
+     (with-open [txn (.txnRead env)]
+       (some? (.get db txn (hash->lmdb-key h))))))
 
   (s-delete [this h]
-    (when-not (store/slot-zero-key? h)
-      (with-open [txn (.txnWrite env)]
-        (.delete db txn (hash->lmdb-key h))
-        (.commit txn)))
+    (with-open [txn (.txnWrite env)]
+      (.delete db txn (hash->lmdb-key h))
+      (.commit txn))
     (store/completed this))
 
   (s-reset [this]
     ;; The reserved slot stays.
     (let [slot (with-open [txn (.txnRead env)]
-                 (when-let [buf (.get db txn (hash->lmdb-key (store/hex->hash store/slot-zero-hex)))]
+                 (when-let [buf (.get db txn (slot-key-buf))]
                    (bb->bytes buf)))]
       (with-open [txn (.txnWrite env)]
         (.drop db txn)
         (when slot
-          (.put db txn (hash->lmdb-key (store/hex->hash store/slot-zero-hex))
+          (.put db txn (slot-key-buf)
                 (bytes->direct-bb slot) (make-array PutFlags 0)))
         (.commit txn)))
     (store/completed this))
@@ -173,11 +186,14 @@
                  (with-open [cursor (.openCursor db txn)]
                    (loop [acc []]
                      (if (.next cursor)
-                       (let [h (lmdb-key->hash (.key cursor))]
-                         (recur (if (or (contains? live (store/hash->hex h))
-                                        (store/slot-zero-key? h))
-                                  acc
-                                  (conj acc h))))
+                       (let [^ByteBuffer k (.key cursor)]
+                         (if (not= 32 (.remaining k))
+                           ;; Not a content key: the slot key "root" (4 bytes).
+                           (recur acc)
+                           (let [h (lmdb-key->hash k)]
+                             (recur (if (contains? live (store/hash->hex h))
+                                      acc
+                                      (conj acc h))))))
                        acc))))]
       (when (seq drop)
         (with-open [txn (.txnWrite env)]
@@ -193,29 +209,17 @@
        (with-open [cursor (.openCursor db txn)]
          (loop [entries 0 edn 0 wire 0]
            (if (.next cursor)
-             (let [h (lmdb-key->hash (.key cursor))
-                   v (lmdb-val->entry h (.val cursor))]
-               (recur (inc entries)
-                      (+ edn (bytes/edn-bytes v))
-                      (+ wire (bytes/wire-bytes v))))
+             (let [^ByteBuffer k (.key cursor)]
+               (if (not= 32 (.remaining k))
+                 ;; Not a content key: the slot key "root".
+                 (recur entries edn wire)
+                 (let [h (lmdb-key->hash k)
+                       v (lmdb-val->entry h (.val cursor))]
+                   (recur (inc entries)
+                          (+ edn (bytes/edn-bytes v))
+                          (+ wire (bytes/wire-bytes v))))))
              {:entries entries :edn-bytes edn :wire-bytes wire})))))))
 
-
-;; =============================================================================
-;; Reserved root slot (the zero key)
-;; =============================================================================
-;; Stored in the content DB under the zero key, as UTF-8 EDN {:slot v}.
-;; Ordinary reads never decode it (s-get treats the zero key as absent).
-
-(defn- slot-key-buf []
-  (hash->lmdb-key (store/hex->hash store/slot-zero-hex)))
-
-(defn- slot-decode [^ByteBuffer buf]
-  (when buf
-    (:slot (wire/read-edn (String. (bb->bytes buf) "UTF-8")))))
-
-(defn- slot-encode [v]
-  (bytes->direct-bb (.getBytes ^String (wire/write-edn {:slot v}) "UTF-8")))
 
 (extend-type LmdbStore
   store/ISlot

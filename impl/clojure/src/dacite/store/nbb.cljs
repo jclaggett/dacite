@@ -100,40 +100,41 @@
                (vec (.readdirSync fs d))))]
       (walk dir))))
 
-(defn- slot-file? [p]
-  (= (.basename path p) (str store/slot-zero-hex ".edn")))
+(def ^:private slot-file-name
+  "The reserved root slot lives in `{base}/ROOT.edn`, at the top of the
+   store directory, outside the ab/cd/<hex>.edn layout of content."
+  "ROOT.edn")
+
+(defn- content-file? [p]
+  (not= (.basename path p) slot-file-name))
 
 (defrecord FileStore [base]
   store/IStore
   (s-get [_ h]
     (store/completed
-     (when-not (store/slot-zero-key? h)
-       (let [p (hash->path base h)]
-         (when (.existsSync fs p)
-           (read-edn p))))))
+     (let [p (hash->path base h)]
+       (when (.existsSync fs p)
+         (read-edn p)))))
 
   (s-put [this h value]
-    (store/reject-slot-put! h)
     (let [p (hash->path base h)]
       (ensure-parent-dirs! p)
       (write-edn p value)
       (store/completed this)))
 
   (s-has? [_ h]
-    (store/completed (and (not (store/slot-zero-key? h))
-                          (.existsSync fs (hash->path base h)))))
+    (store/completed (.existsSync fs (hash->path base h))))
 
   (s-delete [this h]
-    (when-not (store/slot-zero-key? h)
-      (let [p (hash->path base h)]
-        (when (.existsSync fs p)
-          (.unlinkSync fs p))))
+    (let [p (hash->path base h)]
+      (when (.existsSync fs p)
+        (.unlinkSync fs p)))
     (store/completed this))
 
   (s-reset [this]
     ;; The reserved slot stays.
     (doseq [p (walk-edn-files (str base))
-            :when (not (slot-file? p))]
+            :when (content-file? p)]
       (.unlinkSync fs p))
     (store/completed this))
 
@@ -142,9 +143,9 @@
     ;; Filenames are the hashes. Node files that are kept are not read.
     (let [removed (volatile! 0)]
       (doseq [p (walk-edn-files (str base))
+              :when (content-file? p)
               :let [hex (.substring (.basename path p) 0 64)]
-              :when (and (not (contains? live hex))
-                         (not= hex store/slot-zero-hex))]
+              :when (not (contains? live hex))]
         (.unlinkSync fs p)
         (vswap! removed inc))
       (store/completed {:removed @removed})))
@@ -160,15 +161,15 @@
                      (update :edn-bytes + (bytes/edn-bytes v))
                      (update :wire-bytes + (bytes/wire-bytes v)))))
              {:entries 0 :edn-bytes 0 :wire-bytes 0}
-             (walk-edn-files (str base))))))
+             (filter content-file? (walk-edn-files (str base)))))))
 
 
 ;; =============================================================================
-;; Reserved root slot (the zero key)
+;; Reserved root slot (the key "root")
 ;; =============================================================================
 
 (defn- slot-path [base]
-  (hash->path base (store/hex->hash store/slot-zero-hex)))
+  (.join path (str base) slot-file-name))
 
 (defn- sleep-ms [ms]
   ;; nbb is one thread: block it with Atomics.wait on a private buffer.
@@ -212,7 +213,6 @@
     (if (nil? v)
       (when (.existsSync fs p) (.unlinkSync fs p))
       (let [tmp (str p ".tmp")]
-        (ensure-parent-dirs! p)
         (write-edn tmp {:slot v})
         (.renameSync fs tmp p)))))
 

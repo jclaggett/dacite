@@ -66,12 +66,14 @@
   (store/completed st))
 
 ;; =============================================================================
-;; Reserved root slot (the zero key)
+;; Reserved root slot (the key "root")
 ;; =============================================================================
-;; Stored in the content DB under the zero key, as UTF-8 EDN {:slot v}.
+;; Stored in the content DB under the 4-byte text key "root", as UTF-8 EDN
+;; {:slot v}. Content keys are 32 bytes, so the two never meet: ordinary
+;; reads look up 32-byte keys only, and sweeps and stats skip other keys.
 
 (defn- slot-buf []
-  (hash->buf (store/hex->hash store/slot-zero-hex)))
+  (str-buf store/slot-key))
 
 (defn- slot-decode [buf]
   (when buf
@@ -81,22 +83,18 @@
   store/IStore
   (s-get [_ h]
     (store/completed
-     (when-not (store/slot-zero-key? h)
-       (when-let [buf (.get db (hash->buf h))]
-         (bin/decode-store-value h buf)))))
+     (when-let [buf (.get db (hash->buf h))]
+       (bin/decode-store-value h buf))))
 
   (s-put [this h value]
-    (store/reject-slot-put! h)
     (.putSync db (hash->buf h) (js/Buffer.from (bin/encode-store-value value)))
     (store/completed this))
 
   (s-has? [_ h]
-    (store/completed (and (not (store/slot-zero-key? h))
-                          (some? (.get db (hash->buf h))))))
+    (store/completed (some? (.get db (hash->buf h)))))
 
   (s-delete [this h]
-    (when-not (store/slot-zero-key? h)
-      (.removeSync db (hash->buf h)))
+    (.removeSync db (hash->buf h))
     (store/completed this))
 
   (s-reset [this]
@@ -116,9 +114,10 @@
         (let [step (.next it)]
           (when-not (.-done step)
             (let [k (.-key (.-value step))
-                  hex (store/hash->hex (buf->hash k))]
-              (when-not (or (contains? live hex)
-                            (= hex store/slot-zero-hex))
+                  hex (when (= 32 (.-length k))
+                        (store/hash->hex (buf->hash k)))]
+              ;; A key that is not 32 bytes is not content: the slot key "root".
+              (when (and hex (not (contains? live hex)))
                 (vswap! drop conj (js/Buffer.from k))))
             (recur))))
       (doseq [k @drop]
@@ -134,11 +133,15 @@
            (if (.-done step)
              {:entries entries :edn-bytes edn :wire-bytes wire}
              (let [entry (.-value step)
-                   h (buf->hash (.-key entry))
-                   v (bin/decode-store-value h (.-value entry))]
-               (recur (inc entries)
-                      (+ edn (bytes/edn-bytes v))
-                      (+ wire (bytes/wire-bytes v)))))))))))
+                   k (.-key entry)]
+               (if (not= 32 (.-length k))
+                 ;; Not a content key: the slot key "root".
+                 (recur entries edn wire)
+                 (let [h (buf->hash k)
+                       v (bin/decode-store-value h (.-value entry))]
+                   (recur (inc entries)
+                          (+ edn (bytes/edn-bytes v))
+                          (+ wire (bytes/wire-bytes v)))))))))))))
 
 
 (extend-type NbbLmdbStore

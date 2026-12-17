@@ -345,9 +345,7 @@
                       (let [h (hash-hex->hash (get value "hash"))
                             session (get-in @(:state r) [:sessions peer])
                             {:keys [max-frame record]} session]
-                        ;; The reserved root slot (the zero key) is never served.
-                        (when (and (not (store/slot-zero-key? h))
-                                   (some? (store/await (store/s-get view h))))
+                        (when (some? (store/await (store/s-get view h)))
                           (plan-items view h stream max-frame record (:literals? r)
                                       (:max-literal-bytes r)))))
                     ;; the walk reads the whole value: fetch it a subtree at a time

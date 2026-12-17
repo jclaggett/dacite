@@ -29,7 +29,7 @@ Decisions from the design session:
 2. **Two APIs.** A pure memory has put and get. A Root memory is a pure memory plus one root slot, with read-root, compare-and-set (authorized) and watch.
 3. **Naming is open.** Working terms in this note: "pure memory" and "Root memory".
 4. **One root.** One root pointer per Root memory. It can point to a map of named values, which gives any number of named refs.
-5. **One atomic op below.** The low layer gains exactly one atomic op: compare-and-set on a reserved slot. The proposed slot is the zero key.
+5. **One atomic op below.** The low layer gains exactly one atomic op: compare-and-set on a reserved slot. The slot key is `"root"` (*changed from the zero key, Dec 17*).
 6. **Authorization from the start.** Compare-and-set requires authorization. The slot holds a small signed root record.
 7. ~~**Remote is read-only.** Over `dacite-roots`, a remote peer may query and watch a root. Compare-and-set stays local. The suggest flow is deferred.~~ *Superseded Dec 16: authorized compare-and-set works for remote callers too.*
 8. **First user: dsync**, an rsync-like one-way directory mirror.
@@ -90,18 +90,19 @@ This answers old open question 1 for now: a single root, not named slots.
 
 A Root memory should work on top of any memory. But compare-and-set needs atomicity, and put and get do not give it. So the low layer gains exactly **one** atomic operation: compare-and-set on a **reserved slot**. A mem atom, LMDB and a file can each do this cheaply.
 
-**Proposed slot: the zero key.** Every real hash is the digest of a state in SL(2, F_p), a 2x2 matrix with determinant 1 (`docs/book/02-hash-fusion/chapter.md`). The zero matrix has determinant 0, so it is not a state. Do not use the identity matrix: empty sequences hash to the identity.
+**Slot key: `"root"`.** *Decided by Jonathan, Dec 17. This replaces the zero key proposed earlier.* The slot key does not have to be a digest. `"root"` is a short text key, so it cannot collide with any 32-byte content hash, and no rule is needed to keep content out of it. Content at the zero hash is ordinary content.
 
-Caveat, checked against the code: store keys are 32-byte **digests** of the 128-byte state, not the state itself. The digest is xor-linear and not injective. So the zero digest is not provably outside the set of real hashes, even though the zero matrix is outside SL(2, F_p). A real collision is very unlikely, and a reserved key is safe by rule anyway. See open question 5.
+- In memory and LRU stores, the slot is the map entry `"root"`. Content keys are hash vectors (JVM) or hex strings (nbb), so they never equal it.
+- In LMDB, the slot is the 4-byte text key `"root"` in the content database. Content keys are 32 bytes, so sweeps and stats skip any key that is not 32 bytes.
+- In a file store, the slot is its own file, `{base}/ROOT.edn`, at the top of the store directory, outside the `ab/cd/<hex>.edn` layout. It sits beside today's root cell file `{base}/ROOT`.
 
-The zero key breaks the rule "key = hash of value". So:
+The slot is not content, so:
 
 - LRU eviction must never evict it.
 - GC must never sweep it.
 - A peer must never serve it over `dacite-peer`.
-- Receivers must never hash-verify it.
 
-Today's code keeps the root apart from content instead: a `ROOT` file, or the LMDB `meta` database. See open question 5.
+Today's code keeps the root apart from content instead: a `ROOT` file, or the LMDB `meta` database. Question 5 is answered: the slot lives inside the content memory.
 
 ## Authorization
 
@@ -283,7 +284,7 @@ Answered or deferred:
 - Old 1 (named slot or single root): single root, Dec 15. Paths reach names inside it, Dec 16.
 - Old 2 (signed answers, so a root can be relayed): yes, signed root records, Dec 15.
 - Old 3 to 7 (suggest flow): deferred Dec 15, returned Dec 16 as signed path compare-and-set.
-- 5 (the reserved slot): inside the content memory, under the zero key. Jonathan, Dec 16. Built by the reserved-slot PR: a put that names the zero key is rejected, and the slot is kept from GC, `retain-inner!`, LRU eviction and peer serving.
+- 5 (the reserved slot): inside the content memory. Jonathan, Dec 16. *Changed Dec 17:* the slot key is `"root"`, not the zero key, so the rule that rejected a put hashing to zero is gone. The reserved-slot PR keeps the slot from GC, `retain-inner!`, LRU eviction and peer serving.
 - 7 (deleting at a path): yes. A compare-and-set with new nil removes the key, like `dissoc` in lenses. Jonathan, Dec 16.
 - Blocked lens writes: `reset!` and `swap!` on a lens whose path runs into a leaf return `:path-blocked`, as PR #103 does. Jonathan, Dec 16.
 - Missing intermediate maps: a path compare-and-set with old nil creates them, following the lens pattern. Decided later on Dec 16. Jonathan noted we can change our minds later.

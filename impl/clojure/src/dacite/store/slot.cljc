@@ -2,7 +2,7 @@
   "The reserved root slot (docs/design/roots.md, \"The reserved slot\").
 
    A Root memory keeps its root in one reserved slot inside the content
-   memory, under the zero key. The low layer gains one atomic operation
+   memory, under the key 'root'. The low layer gains one atomic operation
    for it: compare-and-set. This namespace is that operation, plus a read
    and in-process watches:
 
@@ -14,65 +14,35 @@
    The slot's value is any EDN value. Signing (the signed root record) and
    authorization come later, above this layer.
 
-   The zero key breaks \"key = hash of value\", so ordinary store access
-   never sees the slot: `s-get` and `s-has?` treat the zero key as absent,
-   `s-put` rejects it, and `s-delete` and `s-reset` leave it alone. Sweeps
-   (GC, `retain-inner!`) and LRU eviction keep it. A peer never serves it.
+   The key 'root' is not a digest, so it cannot collide with a content hash, and
+   ordinary store access never reaches it: a store call names a hash.
+   `s-reset` leaves the slot alone. Sweeps (GC, `retain-inner!`) and LRU
+   eviction keep it, and it does not count toward the LRU capacity. No
+   peer request can name it, because a peer `get` names a hash.
 
    Backends implement `ISlot`. Wrappers delegate to the store that holds
    the entries."
   (:require [dacite.store :as store]))
 
-(def zero-hex
-  "Hex of the zero key."
-  store/slot-zero-hex)
-
-(def zero-key
-  "The reserved slot's key: the zero hash, in host words."
-  (store/hex->hash zero-hex))
-
-(def zero-key?
-  "True if `h` is the zero key."
-  store/slot-zero-key?)
+(def slot-key
+  "The reserved slot's key: the string 'root'."
+  store/slot-key)
 
 ;; =============================================================================
 ;; Watches (in one process)
 ;; =============================================================================
 
 (defonce ^:private watch-tables
-  ;; backend identity -> atom of {k f}. An entry exists only while the
-  ;; backend has at least one watch.
+  ;; backend identity -> {k f}. An entry exists only while the backend has
+  ;; at least one watch. Every change is one swap of this atom, so an add
+  ;; and a remove of the last watch cannot interleave.
   (atom {}))
-
-(defn- watch-table
-  "The existing watch atom for backend identity `id`, or nil. Never creates
-   one, so a compare-and-set on a store with no watches keeps no reference
-   to it."
-  [id]
-  (get @watch-tables id))
-
-(defn- ensure-watch-table!
-  "The watch atom for backend identity `id`, created if missing. Only
-   `add-slot-watch` creates a table."
-  [id]
-  (or (get @watch-tables id)
-      (get (swap! watch-tables (fn [m] (if (contains? m id) m (assoc m id (atom {}))))) id)))
-
-(defn- drop-empty-watch-table!
-  "Remove the table of backend identity `id` once it holds no watches and
-   is still that empty table."
-  [id]
-  (swap! watch-tables
-         (fn [m]
-           (let [t (get m id)]
-             (if (and t (empty? @t)) (dissoc m id) m))))
-  nil)
 
 (defn notify!
   "Call each watch in `table` with old and new, when they differ."
   [table st old new]
   (when (not= old new)
-    (doseq [[k f] @table]
+    (doseq [[k f] table]
       (f k st old new)))
   nil)
 
@@ -105,7 +75,7 @@
   (require-slot! st)
   (let [[ok old now] (store/-slot-cas! st expected new)]
     (when ok
-      (when-let [table (watch-table (store/-slot-id st))]
+      (when-let [table (get @watch-tables (store/-slot-id st))]
         (notify! table st old now)))
     (boolean ok)))
 
@@ -113,15 +83,21 @@
   "Register watch `f` of (fn [k st old new]) on the reserved slot. Returns st."
   [st k f]
   (require-slot! st)
-  (swap! (ensure-watch-table! (store/-slot-id st)) assoc k f)
+  ;; One swap of `watch-tables`: the add cannot land in a table that a
+  ;; concurrent remove of the last watch has just dropped.
+  (swap! watch-tables update (store/-slot-id st) assoc k f)
   st)
 
 (defn remove-slot-watch
-  "Remove watch `k` from the reserved slot. Returns st."
+  "Remove watch `k` from the reserved slot. Drops the store's entry once it
+   holds no watches. Returns st."
   [st k]
   (require-slot! st)
   (let [id (store/-slot-id st)]
-    (when-let [table (watch-table id)]
-      (swap! table dissoc k)
-      (drop-empty-watch-table! id)))
+    (swap! watch-tables
+           (fn [m]
+             (if-let [table (get m id)]
+               (let [table (dissoc table k)]
+                 (if (empty? table) (dissoc m id) (assoc m id table)))
+               m))))
   st)

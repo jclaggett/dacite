@@ -8,28 +8,13 @@
    skipped on nbb when the LMDB addon does not load.
 
    `is` is `dacite.store.check`."
-  (:require [dacite.peer.frame :as frame]
-            [dacite.peer.harness :as harness]
-            [dacite.peer.msg :as msg]
-            [dacite.peer.responder :as responder]
-            [dacite.peer.verify :as verify]
-            [dacite.reveal :as reveal]
-            [dacite.rooted.gc :as gc]
+  (:require             [dacite.rooted.gc :as gc]
             [dacite.store :as store]
             [dacite.store.check :refer [is]]
             [dacite.store.chunk :as chunk]
             [dacite.store.lru :as lru]
             [dacite.store.slot :as slot]
             [dacite.value :as v]))
-
-(defn- thrown-reason [f]
-  (try (f) nil (catch #?(:clj Throwable :cljs :default) e (:reason (ex-data e)))))
-
-(defn- reveal-items
-  "The wire-v1 items of a full reveal of `h` in `st`."
-  [st h]
-  (mapv (fn [x] {:enc :node :hash x :entry (store/await (store/s-get st x))})
-        (reveal/page-order st h)))
 
 (defn- content
   "A small map value and its hash, stored in `st`."
@@ -52,20 +37,19 @@
   (is (nil? (slot/get-slot st))))
 
 (defn- exercise-hidden
-  "Ordinary store access never sees or removes the slot."
+  "s-reset leaves the slot alone. Content at the zero hash is ordinary."
   [st]
   (is (true? (slot/cas-slot! st nil {"root" "keep"})))
-  (let [z slot/zero-key]
-    (is (nil? (store/await (store/s-get st z))))
-    (is (false? (store/await (store/s-has? st z))))
-    (is (= :reserved-slot (thrown-reason #(store/await (store/s-put st z ["i64" 1])))))
-    (store/await (store/s-delete st z))
+  (let [z (store/hex->hash (apply str (repeat 64 "0")))]
+    ;; The zero hash is not the slot: it stores and reads as content.
+    (store/await (store/s-put st z ["i64" 1]))
+    (is (= ["i64" 1] (store/await (store/s-get st z))))
+    (is (= {"root" "keep"} (slot/get-slot st))))
+  (let [[h _] (content st)]
+    (store/await (store/s-put st h ["map" {}]))
+    (store/await (store/s-reset st))
     (is (= {"root" "keep"} (slot/get-slot st)))
-    (let [[h _] (content st)]
-      (store/await (store/s-put st h ["map" {}]))
-      (store/await (store/s-reset st))
-      (is (= {"root" "keep"} (slot/get-slot st)))
-      (is (nil? (store/await (store/s-get st h)))))))
+    (is (nil? (store/await (store/s-get st h))))))
 
 (defn- exercise-sweep
   "A sweep with an empty live set keeps the slot."
@@ -120,9 +104,8 @@
   (let [st (lru/lru-store 2)]
     (is (true? (slot/cas-slot! st nil {"root" "keep"})))
     (doseq [i (range 6)]
-      (store/await (store/s-put st [i 0 0 1] ["i64" i])))
+      (store/await (store/s-put st [i 0 0 0] ["i64" i])))
     (is (= {"root" "keep"} (slot/get-slot st)))
-    (is (nil? (store/await (store/s-get st slot/zero-key))))
     (store/await (store/s-reset st))
     (is (= {"root" "keep"} (slot/get-slot st)))))
 
@@ -137,6 +120,24 @@
       (let [rs (store/file dir)]
         (is (= {"root" "persisted"} (slot/get-slot rs)))
         (exercise-sweep (:content rs)))
+      (finally
+        ((:rm-rf env) dir)))))
+
+(defn file-slot-lives-in-root-edn
+  [env]
+  (let [dir ((:tmp-dir env) "dacite-slot-root-edn-")]
+    (try
+      (let [rs (store/file dir)
+            slot-path ((:join env) dir "ROOT.edn")]
+        (is (true? (slot/cas-slot! rs nil {"root" "here"})))
+        (is ((:exists? env) slot-path))
+        ;; The rooted store's own root cell is `{dir}/ROOT`, a different file.
+        (is (not= slot-path ((:join env) dir "ROOT")))
+        ;; Sweeps and resets leave ROOT.edn in place.
+        (exercise-sweep (:content rs))
+        (store/await (store/s-reset (:content rs)))
+        (is ((:exists? env) slot-path))
+        (is (= {"root" "swept"} (slot/get-slot rs))))
       (finally
         ((:rm-rf env) dir)))))
 
@@ -160,50 +161,6 @@
           (finally (close-lmdb env rs))))
       (finally
         ((:rm-rf env) dir)))))
-
-(defn- ask-responder
-  "Frame kinds a fresh responder over `st` writes in answer to a `get` of `h`."
-  [st h]
-  (let [sent (atom [])
-        clock (atom 0)
-        r (harness/responder {:store st :now (fn [] @clock)
-                              :hello responder/default-hello
-                              :send! (fn [_p bs] (swap! sent conj bs))
-                              :close! (fn [_p])
-                              :buffered (fn [_ _] 0)})]
-    (responder/open-session! r "p")
-    (harness/responder-on-frame! r "p" (msg/encode-message {:type :hello :stream 0
-                                                            :value responder/default-hello}))
-    (reset! sent [])
-    (harness/responder-on-frame!
-     r "p" (msg/encode-message {:type :get :stream 1
-                                :value {"hash" (msg/hash-ref (store/hash->hex h))
-                                        "policy" "default" "recv-max" 65536}}))
-    ;; Answers are paced by the peer's rate; let the clock run on.
-    (swap! clock + 10000)
-    (responder/tick! r)
-    (mapv #(:type (frame/decode-frame %)) @sent)))
-
-(defn peer-never-serves-the-slot
-  [_]
-  (let [st (store/mem-store)
-        [h _] (content st)]
-    (is (true? (slot/cas-slot! st nil {"root" "secret"})))
-    ;; A stored value is served; the slot is answered as an unknown hash.
-    (let [served (ask-responder st h)]
-      (is (some #{:item-stream} served))
-      (is (not (some #{:error} served))))
-    (is (= [:error] (ask-responder st slot/zero-key)))))
-
-(defn receiver-refuses-the-zero-key-item
-  [_]
-  (let [st (store/mem-store)
-        [h _] (content st)
-        item (first (reveal-items st h))
-        why (fn [it] (try (verify/verify-item! st it) nil
-                          (catch #?(:clj Throwable :cljs :default) e (:reason (ex-data e)))))]
-    (is (nil? (why item)))
-    (is (= :bad-hash (why (assoc item :hash slot/zero-key))))))
 
 (defn chunked-slot-survives-retain-inner
   [env]
@@ -274,8 +231,7 @@
    "file-slot-cas-and-reopen" file-slot-cas-and-reopen
    "lmdb-slot-cas-and-reopen" lmdb-slot-cas-and-reopen
    "chunked-slot-survives-retain-inner" chunked-slot-survives-retain-inner
-   "peer-never-serves-the-slot" peer-never-serves-the-slot
-   "receiver-refuses-the-zero-key-item" receiver-refuses-the-zero-key-item
    "cas-slot-alone-does-not-keep-watch-tables" cas-slot-alone-does-not-keep-watch-tables
    "add-then-remove-watch-restores-watch-tables" add-then-remove-watch-restores-watch-tables
+   "file-slot-lives-in-root-edn" file-slot-lives-in-root-edn
    "rooted-and-lens-share-the-slot" rooted-and-lens-share-the-slot})
