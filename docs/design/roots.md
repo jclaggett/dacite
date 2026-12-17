@@ -275,9 +275,7 @@ Not painting into a corner: the authorizer hook (with the path), signed records 
 2. **Key management and distribution.** How does a writer get its key, and how do watchers learn which keys to trust?
 3. **Cross-process watch.** Polling or a file watcher, when two processes share one LMDB or file memory?
 4. **Where `seq` lives.** In the signed record, chosen by the writer, or assigned by the slot? And what does `seq` in a compare-and-set request mean?
-5. **The reserved slot.** Is the zero key stored inside the content memory, or beside it (today: `ROOT` file, LMDB `meta`)? And does the zero digest need a rule, given that digests are not injective?
 6. **Trusted peer.** Confirm the proposed rule: trusted means signed by a key the authorizer accepts for that root.
-7. **Deleting at a path.** Does a compare-and-set with new nil remove the key, like `dissoc`? Today's lenses do that.
 8. **Old suggest questions.** May the server pull the new value from a peer other than the caller? Must the caller stay connected during the pull? What survives a roots-channel close? These return with remote compare-and-set.
 
 Answered or deferred:

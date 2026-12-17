@@ -40,15 +40,33 @@
 ;; =============================================================================
 
 (defonce ^:private watch-tables
-  ;; backend identity -> atom of {k f}. Watches live as long as the backend.
+  ;; backend identity -> atom of {k f}. An entry exists only while the
+  ;; backend has at least one watch.
   (atom {}))
 
-(defn watch-table
-  "The watch atom for backend identity `id` (shared by stores of the same
-   file or LMDB directory in this process)."
+(defn- watch-table
+  "The existing watch atom for backend identity `id`, or nil. Never creates
+   one, so a compare-and-set on a store with no watches keeps no reference
+   to it."
+  [id]
+  (get @watch-tables id))
+
+(defn- ensure-watch-table!
+  "The watch atom for backend identity `id`, created if missing. Only
+   `add-slot-watch` creates a table."
   [id]
   (or (get @watch-tables id)
       (get (swap! watch-tables (fn [m] (if (contains? m id) m (assoc m id (atom {}))))) id)))
+
+(defn- drop-empty-watch-table!
+  "Remove the table of backend identity `id` once it holds no watches and
+   is still that empty table."
+  [id]
+  (swap! watch-tables
+         (fn [m]
+           (let [t (get m id)]
+             (if (and t (empty? @t)) (dissoc m id) m))))
+  nil)
 
 (defn notify!
   "Call each watch in `table` with old and new, when they differ."
@@ -87,19 +105,23 @@
   (require-slot! st)
   (let [[ok old now] (store/-slot-cas! st expected new)]
     (when ok
-      (notify! (watch-table (store/-slot-id st)) st old now))
+      (when-let [table (watch-table (store/-slot-id st))]
+        (notify! table st old now)))
     (boolean ok)))
 
 (defn add-slot-watch
   "Register watch `f` of (fn [k st old new]) on the reserved slot. Returns st."
   [st k f]
   (require-slot! st)
-  (swap! (watch-table (store/-slot-id st)) assoc k f)
+  (swap! (ensure-watch-table! (store/-slot-id st)) assoc k f)
   st)
 
 (defn remove-slot-watch
   "Remove watch `k` from the reserved slot. Returns st."
   [st k]
   (require-slot! st)
-  (swap! (watch-table (store/-slot-id st)) dissoc k)
+  (let [id (store/-slot-id st)]
+    (when-let [table (watch-table id)]
+      (swap! table dissoc k)
+      (drop-empty-watch-table! id)))
   st)

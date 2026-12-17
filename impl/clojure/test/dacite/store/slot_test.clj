@@ -26,6 +26,8 @@
 (deftest chunked-slot-survives-retain-inner (run-check "chunked-slot-survives-retain-inner"))
 (deftest peer-never-serves-the-slot (run-check "peer-never-serves-the-slot"))
 (deftest receiver-refuses-the-zero-key-item (run-check "receiver-refuses-the-zero-key-item"))
+(deftest cas-slot-alone-does-not-keep-watch-tables (run-check "cas-slot-alone-does-not-keep-watch-tables"))
+(deftest add-then-remove-watch-restores-watch-tables (run-check "add-then-remove-watch-restores-watch-tables"))
 (deftest rooted-and-lens-share-the-slot (run-check "rooted-and-lens-share-the-slot"))
 
 (deftest every-check-has-a-deftest

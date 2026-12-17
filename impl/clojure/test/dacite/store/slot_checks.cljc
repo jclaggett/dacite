@@ -219,6 +219,44 @@
       (finally
         ((:rm-rf env) dir)))))
 
+(defn- watch-table-count []
+  (count @@#'slot/watch-tables))
+
+(defn cas-slot-alone-does-not-keep-watch-tables
+  [_]
+  (let [before (watch-table-count)]
+    (dotimes [_ 5]
+      (let [st (store/mem-store)]
+        (is (true? (slot/cas-slot! st nil 1)))
+        (is (false? (slot/cas-slot! st nil 2)))
+        (is (true? (slot/cas-slot! st 1 nil)))
+        (slot/remove-slot-watch st :none)))
+    (is (= before (watch-table-count)))))
+
+(defn add-then-remove-watch-restores-watch-tables
+  [_]
+  (let [before (watch-table-count)
+        st (store/mem-store)
+        other (store/mem-store)
+        seen (atom [])]
+    (slot/add-slot-watch st :a (fn [_ _ o n] (swap! seen conj [o n])))
+    (slot/add-slot-watch st :b (fn [_ _ _ _]))
+    (slot/add-slot-watch other :a (fn [_ _ _ _]))
+    (is (= (+ before 2) (watch-table-count)))
+    (is (true? (slot/cas-slot! st nil 1)))
+    (is (= [[nil 1]] @seen))
+    ;; One watch left: the table stays.
+    (slot/remove-slot-watch st :b)
+    (is (= (+ before 2) (watch-table-count)))
+    (slot/remove-slot-watch st :a)
+    (is (= (inc before) (watch-table-count)))
+    ;; Removed watch no longer fires; CAS does not recreate a table.
+    (is (true? (slot/cas-slot! st 1 2)))
+    (is (= [[nil 1]] @seen))
+    (is (= (inc before) (watch-table-count)))
+    (slot/remove-slot-watch other :a)
+    (is (= before (watch-table-count)))))
+
 (defn rooted-and-lens-share-the-slot
   [_]
   (let [rs (store/mem)]
@@ -238,4 +276,6 @@
    "chunked-slot-survives-retain-inner" chunked-slot-survives-retain-inner
    "peer-never-serves-the-slot" peer-never-serves-the-slot
    "receiver-refuses-the-zero-key-item" receiver-refuses-the-zero-key-item
+   "cas-slot-alone-does-not-keep-watch-tables" cas-slot-alone-does-not-keep-watch-tables
+   "add-then-remove-watch-restores-watch-tables" add-then-remove-watch-restores-watch-tables
    "rooted-and-lens-share-the-slot" rooted-and-lens-share-the-slot})
