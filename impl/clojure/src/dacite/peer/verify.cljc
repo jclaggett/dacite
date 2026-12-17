@@ -214,6 +214,10 @@
    (`ft/deep`, `hamt/bitmap`, a page with a ref). Those bytes hold the
    children's hashes, not their measures. See the spec, §3.3."
   [st {:keys [enc hash entry] :as item}]
+  ;; The reserved root slot (the zero key) is never content: refuse it
+  ;; without hash-verifying it (docs/design/roots.md, "The reserved slot").
+  (when (store/slot-zero-key? hash)
+    (bad! :bad-hash "the zero key is the reserved root slot, not content" {:hash hash}))
   (case enc
     :literal
     (do (realize-literal! item) #{:hash :literal})

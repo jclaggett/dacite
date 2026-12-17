@@ -18,7 +18,9 @@
             [clojure.java.io :as io]
             [clojure.edn :as edn]
             [clojure.string :as str])
-  (:import [java.io File]))
+  (:import [java.io File]
+           [java.nio.channels FileChannel]
+           [java.nio.file StandardOpenOption]))
 
 ;; nbb writes 64-bit words as #dacite/u64 "…"; accept them so a store
 ;; directory can be opened from either host. An entry holds long words
@@ -78,32 +80,41 @@
         (throw (store/store-format-mismatch (.getPath dir) nil))
         (spit tag-file (str store/store-format "\n"))))))
 
+(defn- slot-file? [^File f]
+  (= (.getName f) (str store/slot-zero-hex ".edn")))
+
 (defrecord FileStore [base-dir]
   store/IStore
   (s-get [_ h]
     (store/completed
-     (let [f (hash->path base-dir h)]
-       (when (.exists f)
-         (read-edn (slurp f))))))
+     (when-not (store/slot-zero-key? h)
+       (let [f (hash->path base-dir h)]
+         (when (.exists f)
+           (read-edn (slurp f)))))))
 
   (s-put [this h value]
+    (store/reject-slot-put! h)
     (let [f (hash->path base-dir h)]
       (ensure-parent-dirs f)
       (spit f (pr-str (tag-byte-arrays value)))
       (store/completed this)))
 
   (s-has? [_ h]
-    (store/completed (.exists (hash->path base-dir h))))
+    (store/completed (and (not (store/slot-zero-key? h))
+                          (.exists (hash->path base-dir h)))))
 
   (s-delete [this h]
-    (let [f (hash->path base-dir h)]
-      (when (.exists f)
-        (.delete f)))
+    (when-not (store/slot-zero-key? h)
+      (let [f (hash->path base-dir h)]
+        (when (.exists f)
+          (.delete f))))
     (store/completed this))
 
   (s-reset [this]
+    ;; The reserved slot stays.
     (doseq [^File f (file-seq base-dir)
-            :when (and (.isFile f) (.endsWith (.getName f) ".edn"))]
+            :when (and (.isFile f) (.endsWith (.getName f) ".edn")
+                       (not (slot-file? f)))]
       (.delete f))
     (store/completed this))
 
@@ -114,7 +125,8 @@
       (doseq [^File f (file-seq base-dir)
               :when (and (.isFile f) (.endsWith (.getName f) ".edn"))
               :let [hex (subs (.getName f) 0 64)]
-              :when (not (contains? live hex))]
+              :when (and (not (contains? live hex))
+                         (not= hex store/slot-zero-hex))]
         (.delete f)
         (vswap! removed inc))
       (store/completed {:removed @removed})))
@@ -134,6 +146,65 @@
                        (update :wire-bytes + (bytes/wire-bytes v)))))
                {:entries 0 :edn-bytes 0 :wire-bytes 0}
                files)))))
+
+;; =============================================================================
+;; Reserved root slot (the zero key)
+;; =============================================================================
+
+
+(def ^:private slot-locks
+  ;; canonical directory -> lock object, shared by stores of that directory
+  (atom {}))
+
+(defn- slot-lock [^File base-dir]
+  (let [k (.getCanonicalPath base-dir)]
+    (or (get @slot-locks k)
+        (get (swap! slot-locks (fn [m] (if (contains? m k) m (assoc m k (Object.))))) k))))
+
+(defmacro ^:private with-slot-lock
+  "Run body holding this process's lock for the directory and an exclusive
+   OS file lock (`SLOT.lock`), so a slot compare-and-set is atomic across
+   threads and processes."
+  [base-dir & body]
+  `(let [^File base# ~base-dir]
+     (locking (slot-lock base#)
+       (with-open [ch# (FileChannel/open (.toPath (io/file base# "SLOT.lock"))
+                                        (into-array StandardOpenOption
+                                                    [StandardOpenOption/CREATE
+                                                     StandardOpenOption/WRITE]))]
+         (with-open [_lock# (.lock ch#)]
+           ~@body)))))
+
+(defn- read-slot [^File base-dir]
+  (let [f (hash->path base-dir (store/hex->hash store/slot-zero-hex))]
+    (when (.exists f)
+      (:slot (read-edn (slurp f))))))
+
+(defn- write-slot! [^File base-dir v]
+  (let [f (hash->path base-dir (store/hex->hash store/slot-zero-hex))
+        tmp (File. (str (.getPath f) ".tmp"))]
+    (if (nil? v)
+      (when (.exists f) (.delete f))
+      (do (ensure-parent-dirs f)
+          (spit tmp (pr-str (tag-byte-arrays {:slot v})))
+          (java.nio.file.Files/move (.toPath tmp) (.toPath f)
+                                   (into-array java.nio.file.CopyOption
+                                               [java.nio.file.StandardCopyOption/REPLACE_EXISTING
+                                                java.nio.file.StandardCopyOption/ATOMIC_MOVE]))))))
+
+(extend-type FileStore
+  store/ISlot
+  (-slot-id [this] [:file (.getCanonicalPath ^File (:base-dir this))])
+  (-slot-get [this]
+    (with-slot-lock (:base-dir this)
+      (read-slot (:base-dir this))))
+  (-slot-cas! [this expected new]
+    (with-slot-lock (:base-dir this)
+      (let [old (read-slot (:base-dir this))]
+        (if (= expected old)
+          (do (write-slot! (:base-dir this) new)
+              [true old new])
+          [false old old])))))
 
 (defn file-store
   "Create a file-based content-addressed store."

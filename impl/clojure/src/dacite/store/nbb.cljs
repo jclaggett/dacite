@@ -100,31 +100,40 @@
                (vec (.readdirSync fs d))))]
       (walk dir))))
 
+(defn- slot-file? [p]
+  (= (.basename path p) (str store/slot-zero-hex ".edn")))
+
 (defrecord FileStore [base]
   store/IStore
   (s-get [_ h]
     (store/completed
-     (let [p (hash->path base h)]
-       (when (.existsSync fs p)
-         (read-edn p)))))
+     (when-not (store/slot-zero-key? h)
+       (let [p (hash->path base h)]
+         (when (.existsSync fs p)
+           (read-edn p))))))
 
   (s-put [this h value]
+    (store/reject-slot-put! h)
     (let [p (hash->path base h)]
       (ensure-parent-dirs! p)
       (write-edn p value)
       (store/completed this)))
 
   (s-has? [_ h]
-    (store/completed (.existsSync fs (hash->path base h))))
+    (store/completed (and (not (store/slot-zero-key? h))
+                          (.existsSync fs (hash->path base h)))))
 
   (s-delete [this h]
-    (let [p (hash->path base h)]
-      (when (.existsSync fs p)
-        (.unlinkSync fs p)))
+    (when-not (store/slot-zero-key? h)
+      (let [p (hash->path base h)]
+        (when (.existsSync fs p)
+          (.unlinkSync fs p))))
     (store/completed this))
 
   (s-reset [this]
-    (doseq [p (walk-edn-files (str base))]
+    ;; The reserved slot stays.
+    (doseq [p (walk-edn-files (str base))
+            :when (not (slot-file? p))]
       (.unlinkSync fs p))
     (store/completed this))
 
@@ -134,7 +143,8 @@
     (let [removed (volatile! 0)]
       (doseq [p (walk-edn-files (str base))
               :let [hex (.substring (.basename path p) 0 64)]
-              :when (not (contains? live hex))]
+              :when (and (not (contains? live hex))
+                         (not= hex store/slot-zero-hex))]
         (.unlinkSync fs p)
         (vswap! removed inc))
       (store/completed {:removed @removed})))
@@ -151,6 +161,77 @@
                      (update :wire-bytes + (bytes/wire-bytes v)))))
              {:entries 0 :edn-bytes 0 :wire-bytes 0}
              (walk-edn-files (str base))))))
+
+
+;; =============================================================================
+;; Reserved root slot (the zero key)
+;; =============================================================================
+
+(defn- slot-path [base]
+  (hash->path base (store/hex->hash store/slot-zero-hex)))
+
+(defn- sleep-ms [ms]
+  ;; nbb is one thread: block it with Atomics.wait on a private buffer.
+  (.wait js/Atomics (js/Int32Array. (js/SharedArrayBuffer. 4)) 0 0 ms))
+
+(defn- lock-error? [e]
+  (= "EEXIST" (.-code e)))
+
+(defn- with-slot-lock
+  "Run f holding an exclusive lock directory `{base}/SLOT.lock`, so a slot
+   compare-and-set is atomic across processes. nbb is one thread, so one
+   process never contends with itself. A lock older than 10 s is treated
+   as left by a crashed process and removed."
+  [base f]
+  (let [lock (.join path (str base) "SLOT.lock")]
+    (loop [tries 0]
+      (let [got (try (.mkdirSync fs lock) true
+                     (catch :default e
+                       (if (lock-error? e) false (throw e))))]
+        (when-not got
+          (when (> tries 2000)
+            (throw (ex-info "timed out waiting for the root slot lock" {:lock lock})))
+          (try
+            (when (> (- (.now js/Date) (.-mtimeMs (.statSync fs lock))) 10000)
+              (.rmdirSync fs lock))
+            (catch :default _ nil))
+          (sleep-ms 5)
+          (recur (inc tries)))))
+    (try
+      (f)
+      (finally
+        (try (.rmdirSync fs lock) (catch :default _ nil))))))
+
+(defn- read-slot [base]
+  (let [p (slot-path base)]
+    (when (.existsSync fs p)
+      (:slot (read-edn p)))))
+
+(defn- write-slot! [base v]
+  (let [p (slot-path base)]
+    (if (nil? v)
+      (when (.existsSync fs p) (.unlinkSync fs p))
+      (let [tmp (str p ".tmp")]
+        (ensure-parent-dirs! p)
+        (write-edn tmp {:slot v})
+        (.renameSync fs tmp p)))))
+
+(defn- canonical [base]
+  (.resolve path (str base)))
+
+(extend-type FileStore
+  store/ISlot
+  (-slot-id [this] [:file (canonical (:base this))])
+  (-slot-get [this]
+    (with-slot-lock (:base this) #(read-slot (:base this))))
+  (-slot-cas! [this expected new]
+    (with-slot-lock (:base this)
+      (fn []
+        (let [old (read-slot (:base this))]
+          (if (= expected old)
+            (do (write-slot! (:base this) new)
+                [true old new])
+            [false old old]))))))
 
 (defn- check-format!
   "Tag a new (no nodes) store directory; check an existing one."

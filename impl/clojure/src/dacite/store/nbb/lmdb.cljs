@@ -25,7 +25,8 @@
             [dacite.rooted :as rooted]
             [dacite.store :as store]
             [dacite.store.bytes :as bytes]
-            [dacite.wire.binary :as bin]))
+            [dacite.wire.binary :as bin]
+            [dacite.wire :as wire]))
 
 (def ^:private default-map-size
   "Match dacite.store.jvm/lmdb-store default (1 GiB)."
@@ -64,26 +65,46 @@
                                   (js/Buffer.from (bin/encode-store-value v))))))
   (store/completed st))
 
+;; =============================================================================
+;; Reserved root slot (the zero key)
+;; =============================================================================
+;; Stored in the content DB under the zero key, as UTF-8 EDN {:slot v}.
+
+(defn- slot-buf []
+  (hash->buf (store/hex->hash store/slot-zero-hex)))
+
+(defn- slot-decode [buf]
+  (when buf
+    (:slot (wire/read-edn (.toString buf "utf8")))))
+
 (defrecord NbbLmdbStore [env db meta-db]
   store/IStore
   (s-get [_ h]
     (store/completed
-     (when-let [buf (.get db (hash->buf h))]
-       (bin/decode-store-value h buf))))
+     (when-not (store/slot-zero-key? h)
+       (when-let [buf (.get db (hash->buf h))]
+         (bin/decode-store-value h buf)))))
 
   (s-put [this h value]
+    (store/reject-slot-put! h)
     (.putSync db (hash->buf h) (js/Buffer.from (bin/encode-store-value value)))
     (store/completed this))
 
   (s-has? [_ h]
-    (store/completed (some? (.get db (hash->buf h)))))
+    (store/completed (and (not (store/slot-zero-key? h))
+                          (some? (.get db (hash->buf h))))))
 
   (s-delete [this h]
-    (.removeSync db (hash->buf h))
+    (when-not (store/slot-zero-key? h)
+      (.removeSync db (hash->buf h)))
     (store/completed this))
 
   (s-reset [this]
-    (.clearSync db)
+    ;; The reserved slot stays.
+    (let [slot (.get db (slot-buf))]
+      (.clearSync db)
+      (when slot
+        (.putSync db (slot-buf) slot)))
     (store/completed this))
 
   store/ISweep
@@ -96,7 +117,8 @@
           (when-not (.-done step)
             (let [k (.-key (.-value step))
                   hex (store/hash->hex (buf->hash k))]
-              (when-not (contains? live hex)
+              (when-not (or (contains? live hex)
+                            (= hex store/slot-zero-hex))
                 (vswap! drop conj (js/Buffer.from k))))
             (recur))))
       (doseq [k @drop]
@@ -117,6 +139,25 @@
                (recur (inc entries)
                       (+ edn (bytes/edn-bytes v))
                       (+ wire (bytes/wire-bytes v)))))))))))
+
+
+(extend-type NbbLmdbStore
+  store/ISlot
+  (-slot-id [this] (:env this))
+  (-slot-get [this]
+    (slot-decode (.get (:db this) (slot-buf))))
+  (-slot-cas! [this expected new]
+    (let [db (:db this)]
+      ;; One write transaction; LMDB allows one writer at a time.
+      (.transactionSync (:env this)
+        (fn []
+          (let [old (slot-decode (.get db (slot-buf)))]
+            (if (= expected old)
+              (do (if (nil? new)
+                    (.removeSync db (slot-buf))
+                    (.putSync db (slot-buf) (js/Buffer.from (wire/write-edn {:slot new}) "utf8")))
+                  [true old new])
+              [false old old])))))))
 
 (defn lmdb-store
   "Open (or create) an LMDB env at `path`. Same named DBs as JVM."

@@ -18,7 +18,8 @@
    (`path` is a Dacite vector, or a host seq).
    Internals: mem-store, rooted-store, hash→hex, mkey, sync-reachable!."
   (:refer-clojure :exclude [await])
-  (:require [dacite.hash :as hash]))
+  (:require [dacite.hash :as hash]
+            [dacite.host :as host]))
 
 ;; =============================================================================
 ;; Hash utilities (re-exported from dacite.hash)
@@ -114,6 +115,35 @@
      backend computes it."))
 
 ;; =============================================================================
+;; The reserved root slot: the zero key
+;; =============================================================================
+;; docs/design/roots.md, "The reserved slot". The slot operations are in
+;; dacite.store.slot, which requires this namespace.
+
+(def slot-zero-hex
+  "Hex of the zero key, the reserved root slot."
+  (apply str (repeat 64 "0")))
+
+(defn slot-zero-key?
+  "True if `h` is the zero key (a hash, or its hex)."
+  [h]
+  (cond
+    (nil? h) false
+    (string? h) (= slot-zero-hex h)
+    ;; Compare the words, not the hex: this runs on every store read.
+    :else (and (host/word-zero? (nth h 0))
+               (host/word-zero? (nth h 1))
+               (host/word-zero? (nth h 2))
+               (host/word-zero? (nth h 3)))))
+
+(defn reject-slot-put!
+  "Throw when a content put names the zero key."
+  [h]
+  (when (slot-zero-key? h)
+    (throw (ex-info "the zero key is the reserved root slot; content cannot be put there"
+                    {:reason :reserved-slot :hash h}))))
+
+;; =============================================================================
 ;; Promises
 ;; =============================================================================
 
@@ -202,17 +232,27 @@
 
 (defrecord MemStore [data]
   IStore
-  (s-get [_ h] (completed (get @data (mkey h))))
-  (s-put [this h value] (swap! data assoc (mkey h) value) (completed this))
-  (s-has? [_ h] (completed (contains? @data (mkey h))))
-  (s-delete [this h] (swap! data dissoc (mkey h)) (completed this))
-  (s-reset [this] (reset! data {}) (completed this))
+  (s-get [_ h] (completed (when-not (slot-zero-key? h) (get @data (mkey h)))))
+  (s-put [this h value]
+    (reject-slot-put! h)
+    (swap! data assoc (mkey h) value)
+    (completed this))
+  (s-has? [_ h] (completed (and (not (slot-zero-key? h)) (contains? @data (mkey h)))))
+  (s-delete [this h]
+    (when-not (slot-zero-key? h)
+      (swap! data dissoc (mkey h)))
+    (completed this))
+  (s-reset [this]
+    ;; The reserved slot stays.
+    (swap! data #(select-keys % [(mkey (hex->hash slot-zero-hex))]))
+    (completed this))
   ISweep
   (sweep-unmarked [_ live]
     (let [before (count @data)]
       (swap! data (fn [m]
                     (reduce-kv (fn [acc k v]
-                                 (if (contains? live (key-hex k))
+                                 (if (or (contains? live (key-hex k))
+                                         (= (key-hex k) slot-zero-hex))
                                    (assoc acc k v)
                                    acc))
                                {}
@@ -223,6 +263,31 @@
     (let [m @data]
       (completed {:entries (count m)
                   :edn-bytes (reduce (fn [n v] (+ n (count (pr-str v)))) 0 (vals m))}))))
+
+(defprotocol ISlot
+  "Internal. The backend that holds the reserved slot."
+  (-slot-id [this] "Identity of the backend that holds the slot.")
+  (-slot-get [this] "The slot's value, or nil.")
+  (-slot-cas! [this expected new]
+    "Atomic compare-and-set of the slot. Returns [ok? old new-or-old]."))
+
+
+(extend-type MemStore
+  ISlot
+  (-slot-id [this] (:data this))
+  (-slot-get [this] (get @(:data this) (mkey (hex->hash slot-zero-hex))))
+  (-slot-cas! [this expected new]
+    (let [k (mkey (hex->hash slot-zero-hex))
+          ;; One swap: the decision and the write happen on the same map.
+          [before _] (swap-vals! (:data this)
+                                     (fn [m]
+                                       (if (= expected (get m k))
+                                         (if (nil? new) (dissoc m k) (assoc m k new))
+                                         m)))
+          old (get before k)]
+      (if (= expected old)
+        [true old new]
+        [false old old]))))
 
 (defn mem-store
   "Create an in-memory content-addressed store.
@@ -274,6 +339,20 @@
                          (+ n (:removed (await (sweep-unmarked layer live)) 0)))
                        0
                        layers)})))
+
+(defn- slot-layer
+  "The layer that holds a layered store's reserved slot: the last
+   (most durable) layer that can hold one."
+  [this]
+  (or (last (filter #(satisfies? ISlot %) (:layers this)))
+      (throw (ex-info "this store cannot hold the reserved root slot"
+                      {:reason :no-slot}))))
+
+(extend-type LayeredStore
+  ISlot
+  (-slot-id [this] (-slot-id (slot-layer this)))
+  (-slot-get [this] (-slot-get (slot-layer this)))
+  (-slot-cas! [this expected new] (-slot-cas! (slot-layer this) expected new)))
 
 (defn layered-store
   "Create a layered store. Reads fall through from first to last.

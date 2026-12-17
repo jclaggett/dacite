@@ -1,5 +1,5 @@
 (ns dacite.store.store-units-cljs-test
-  "nbb side of the pack, chunk, lens, and rate-limit tests. Run from the
+  "nbb side of the pack, chunk, lens, rate-limit, and reserved-slot tests. Run from the
    repo root:
 
      npm run store-units:test
@@ -19,6 +19,7 @@
             [dacite.store.nbb.lmdb :as lmdb]
             [dacite.store.pack-checks :as pack-checks]
             [dacite.store.rate-limit-checks :as rate-limit-checks]
+            [dacite.store.slot-checks :as slot-checks]
             [dacite.store.storage-cljs-test :as storage]))
 
 (def ^:private fs (js/require "fs"))
@@ -74,7 +75,8 @@
         bad (+ (run "pack checks" pack-checks/checks gap)
                (run "chunk checks" chunk-checks/checks gap)
                (run "lens checks" lens-checks/checks gap)
-               (run "rate-limit checks" rate-limit-checks/checks gap))]
+               (run "rate-limit checks" rate-limit-checks/checks gap)
+               (run "slot checks" slot-checks/checks gap))]
     (when gap
       (println "store-units lmdb SKIP: the native addon did not load.")
       (println (str "  " (ex-message gap))))

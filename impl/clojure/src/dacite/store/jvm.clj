@@ -29,6 +29,7 @@
             [dacite.store.file :as file]
             [dacite.rooted :as rooted]
             [dacite.wire.binary :as bin]
+            [dacite.wire :as wire]
             [clojure.java.io :as io])
   (:import [java.nio ByteBuffer]
            [org.lmdbjava Env EnvFlags Dbi DbiFlags PutFlags]))
@@ -125,11 +126,13 @@
   store/IStore
   (s-get [_ h]
     (store/completed
-     (with-open [txn (.txnRead env)]
-       (when-let [buf (.get db txn (hash->lmdb-key h))]
-         (lmdb-val->entry h buf)))))
+     (when-not (store/slot-zero-key? h)
+       (with-open [txn (.txnRead env)]
+         (when-let [buf (.get db txn (hash->lmdb-key h))]
+           (lmdb-val->entry h buf))))))
 
   (s-put [this h value]
+    (store/reject-slot-put! h)
     (let [^ByteBuffer k (hash->lmdb-key h)
           ^ByteBuffer v (entry->lmdb-val value)]
       (with-open [txn (.txnWrite env)]
@@ -139,19 +142,28 @@
 
   (s-has? [_ h]
     (store/completed
-     (with-open [txn (.txnRead env)]
-       (some? (.get db txn (hash->lmdb-key h))))))
+     (and (not (store/slot-zero-key? h))
+          (with-open [txn (.txnRead env)]
+            (some? (.get db txn (hash->lmdb-key h)))))))
 
   (s-delete [this h]
-    (with-open [txn (.txnWrite env)]
-      (.delete db txn (hash->lmdb-key h))
-      (.commit txn))
+    (when-not (store/slot-zero-key? h)
+      (with-open [txn (.txnWrite env)]
+        (.delete db txn (hash->lmdb-key h))
+        (.commit txn)))
     (store/completed this))
 
   (s-reset [this]
-    (with-open [txn (.txnWrite env)]
-      (.drop db txn)
-      (.commit txn))
+    ;; The reserved slot stays.
+    (let [slot (with-open [txn (.txnRead env)]
+                 (when-let [buf (.get db txn (hash->lmdb-key (store/hex->hash store/slot-zero-hex)))]
+                   (bb->bytes buf)))]
+      (with-open [txn (.txnWrite env)]
+        (.drop db txn)
+        (when slot
+          (.put db txn (hash->lmdb-key (store/hex->hash store/slot-zero-hex))
+                (bytes->direct-bb slot) (make-array PutFlags 0)))
+        (.commit txn)))
     (store/completed this))
 
   store/ISweep
@@ -162,7 +174,8 @@
                    (loop [acc []]
                      (if (.next cursor)
                        (let [h (lmdb-key->hash (.key cursor))]
-                         (recur (if (contains? live (store/hash->hex h))
+                         (recur (if (or (contains? live (store/hash->hex h))
+                                        (store/slot-zero-key? h))
                                   acc
                                   (conj acc h))))
                        acc))))]
@@ -186,6 +199,46 @@
                       (+ edn (bytes/edn-bytes v))
                       (+ wire (bytes/wire-bytes v))))
              {:entries entries :edn-bytes edn :wire-bytes wire})))))))
+
+
+;; =============================================================================
+;; Reserved root slot (the zero key)
+;; =============================================================================
+;; Stored in the content DB under the zero key, as UTF-8 EDN {:slot v}.
+;; Ordinary reads never decode it (s-get treats the zero key as absent).
+
+(defn- slot-key-buf []
+  (hash->lmdb-key (store/hex->hash store/slot-zero-hex)))
+
+(defn- slot-decode [^ByteBuffer buf]
+  (when buf
+    (:slot (wire/read-edn (String. (bb->bytes buf) "UTF-8")))))
+
+(defn- slot-encode [v]
+  (bytes->direct-bb (.getBytes ^String (wire/write-edn {:slot v}) "UTF-8")))
+
+(extend-type LmdbStore
+  store/ISlot
+  (-slot-id [this] (:env this))
+  (-slot-get [this]
+    (let [^Env env (:env this)
+          ^Dbi db (:db this)]
+      (with-open [txn (.txnRead env)]
+        (slot-decode (.get db txn (slot-key-buf))))))
+  (-slot-cas! [this expected new]
+    (let [^Env env (:env this)
+          ^Dbi db (:db this)]
+      ;; One write transaction: LMDB allows one writer at a time, across
+      ;; threads and processes.
+      (with-open [txn (.txnWrite env)]
+        (let [old (slot-decode (.get db txn (slot-key-buf)))]
+          (if (= expected old)
+            (do (if (nil? new)
+                  (.delete db txn (slot-key-buf))
+                  (.put db txn (slot-key-buf) (slot-encode new) (make-array PutFlags 0)))
+                (.commit txn)
+                [true old new])
+            [false old old]))))))
 
 (defn- check-lmdb-format!
   "Tag a new (empty, untagged) store; check an existing one."
