@@ -25,7 +25,8 @@
             [dacite.rooted :as rooted]
             [dacite.store :as store]
             [dacite.store.bytes :as bytes]
-            [dacite.wire.binary :as bin]))
+            [dacite.wire.binary :as bin]
+            [dacite.wire :as wire]))
 
 (def ^:private default-map-size
   "Match dacite.store.jvm/lmdb-store default (1 GiB)."
@@ -64,6 +65,20 @@
                                   (js/Buffer.from (bin/encode-store-value v))))))
   (store/completed st))
 
+;; =============================================================================
+;; Reserved root slot (the key "root")
+;; =============================================================================
+;; Stored in the content DB under the 4-byte text key "root", as UTF-8 EDN
+;; {:slot v}. Content keys are 32 bytes, so the two never meet: ordinary
+;; reads look up 32-byte keys only, and sweeps and stats skip other keys.
+
+(defn- slot-buf []
+  (str-buf store/slot-key))
+
+(defn- slot-decode [buf]
+  (when buf
+    (:slot (wire/read-edn (.toString buf "utf8")))))
+
 (defrecord NbbLmdbStore [env db meta-db]
   store/IStore
   (s-get [_ h]
@@ -83,7 +98,11 @@
     (store/completed this))
 
   (s-reset [this]
-    (.clearSync db)
+    ;; The reserved slot stays.
+    (let [slot (.get db (slot-buf))]
+      (.clearSync db)
+      (when slot
+        (.putSync db (slot-buf) slot)))
     (store/completed this))
 
   store/ISweep
@@ -95,8 +114,10 @@
         (let [step (.next it)]
           (when-not (.-done step)
             (let [k (.-key (.-value step))
-                  hex (store/hash->hex (buf->hash k))]
-              (when-not (contains? live hex)
+                  hex (when (= 32 (.-length k))
+                        (store/hash->hex (buf->hash k)))]
+              ;; A key that is not 32 bytes is not content: the slot key "root".
+              (when (and hex (not (contains? live hex)))
                 (vswap! drop conj (js/Buffer.from k))))
             (recur))))
       (doseq [k @drop]
@@ -112,11 +133,34 @@
            (if (.-done step)
              {:entries entries :edn-bytes edn :wire-bytes wire}
              (let [entry (.-value step)
-                   h (buf->hash (.-key entry))
-                   v (bin/decode-store-value h (.-value entry))]
-               (recur (inc entries)
-                      (+ edn (bytes/edn-bytes v))
-                      (+ wire (bytes/wire-bytes v)))))))))))
+                   k (.-key entry)]
+               (if (not= 32 (.-length k))
+                 ;; Not a content key: the slot key "root".
+                 (recur entries edn wire)
+                 (let [h (buf->hash k)
+                       v (bin/decode-store-value h (.-value entry))]
+                   (recur (inc entries)
+                          (+ edn (bytes/edn-bytes v))
+                          (+ wire (bytes/wire-bytes v)))))))))))))
+
+
+(extend-type NbbLmdbStore
+  store/ISlot
+  (-slot-id [this] (:env this))
+  (-slot-get [this]
+    (slot-decode (.get (:db this) (slot-buf))))
+  (-slot-cas! [this expected new]
+    (let [db (:db this)]
+      ;; One write transaction; LMDB allows one writer at a time.
+      (.transactionSync (:env this)
+        (fn []
+          (let [old (slot-decode (.get db (slot-buf)))]
+            (if (= expected old)
+              (do (if (nil? new)
+                    (.removeSync db (slot-buf))
+                    (.putSync db (slot-buf) (js/Buffer.from (wire/write-edn {:slot new}) "utf8")))
+                  [true old new])
+              [false old old])))))))
 
 (defn lmdb-store
   "Open (or create) an LMDB env at `path`. Same named DBs as JVM."

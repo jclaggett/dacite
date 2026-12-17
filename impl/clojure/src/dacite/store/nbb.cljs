@@ -100,6 +100,14 @@
                (vec (.readdirSync fs d))))]
       (walk dir))))
 
+(def ^:private slot-file-name
+  "The reserved root slot lives in `{base}/ROOT.edn`, at the top of the
+   store directory, outside the ab/cd/<hex>.edn layout of content."
+  "ROOT.edn")
+
+(defn- content-file? [p]
+  (not= (.basename path p) slot-file-name))
+
 (defrecord FileStore [base]
   store/IStore
   (s-get [_ h]
@@ -124,7 +132,9 @@
     (store/completed this))
 
   (s-reset [this]
-    (doseq [p (walk-edn-files (str base))]
+    ;; The reserved slot stays.
+    (doseq [p (walk-edn-files (str base))
+            :when (content-file? p)]
       (.unlinkSync fs p))
     (store/completed this))
 
@@ -133,6 +143,7 @@
     ;; Filenames are the hashes. Node files that are kept are not read.
     (let [removed (volatile! 0)]
       (doseq [p (walk-edn-files (str base))
+              :when (content-file? p)
               :let [hex (.substring (.basename path p) 0 64)]
               :when (not (contains? live hex))]
         (.unlinkSync fs p)
@@ -150,7 +161,77 @@
                      (update :edn-bytes + (bytes/edn-bytes v))
                      (update :wire-bytes + (bytes/wire-bytes v)))))
              {:entries 0 :edn-bytes 0 :wire-bytes 0}
-             (walk-edn-files (str base))))))
+             (filter content-file? (walk-edn-files (str base)))))))
+
+
+;; =============================================================================
+;; Reserved root slot (the key "root")
+;; =============================================================================
+
+(defn- slot-path [base]
+  (.join path (str base) slot-file-name))
+
+(defn- sleep-ms [ms]
+  ;; nbb is one thread: block it with Atomics.wait on a private buffer.
+  (.wait js/Atomics (js/Int32Array. (js/SharedArrayBuffer. 4)) 0 0 ms))
+
+(defn- lock-error? [e]
+  (= "EEXIST" (.-code e)))
+
+(defn- with-slot-lock
+  "Run f holding an exclusive lock directory `{base}/SLOT.lock`, so a slot
+   compare-and-set is atomic across processes. nbb is one thread, so one
+   process never contends with itself. A lock older than 10 s is treated
+   as left by a crashed process and removed."
+  [base f]
+  (let [lock (.join path (str base) "SLOT.lock")]
+    (loop [tries 0]
+      (let [got (try (.mkdirSync fs lock) true
+                     (catch :default e
+                       (if (lock-error? e) false (throw e))))]
+        (when-not got
+          (when (> tries 2000)
+            (throw (ex-info "timed out waiting for the root slot lock" {:lock lock})))
+          (try
+            (when (> (- (.now js/Date) (.-mtimeMs (.statSync fs lock))) 10000)
+              (.rmdirSync fs lock))
+            (catch :default _ nil))
+          (sleep-ms 5)
+          (recur (inc tries)))))
+    (try
+      (f)
+      (finally
+        (try (.rmdirSync fs lock) (catch :default _ nil))))))
+
+(defn- read-slot [base]
+  (let [p (slot-path base)]
+    (when (.existsSync fs p)
+      (:slot (read-edn p)))))
+
+(defn- write-slot! [base v]
+  (let [p (slot-path base)]
+    (if (nil? v)
+      (when (.existsSync fs p) (.unlinkSync fs p))
+      (let [tmp (str p ".tmp")]
+        (write-edn tmp {:slot v})
+        (.renameSync fs tmp p)))))
+
+(defn- canonical [base]
+  (.resolve path (str base)))
+
+(extend-type FileStore
+  store/ISlot
+  (-slot-id [this] [:file (canonical (:base this))])
+  (-slot-get [this]
+    (with-slot-lock (:base this) #(read-slot (:base this))))
+  (-slot-cas! [this expected new]
+    (with-slot-lock (:base this)
+      (fn []
+        (let [old (read-slot (:base this))]
+          (if (= expected old)
+            (do (write-slot! (:base this) new)
+                [true old new])
+            [false old old]))))))
 
 (defn- check-format!
   "Tag a new (no nodes) store directory; check an existing one."

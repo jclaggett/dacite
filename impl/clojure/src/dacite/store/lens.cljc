@@ -307,3 +307,10 @@
       (lens-store? rs) (lens (:base rs) (into (vec (:path rs)) path))
       :else (maybe-watch-parent!
              (->LensStore rs path (atom {}) (atom nil))))))
+
+;; A lens shares its base store's reserved root slot.
+(extend-type LensStore
+  store/ISlot
+  (-slot-id [this] (store/-slot-id (:base this)))
+  (-slot-get [this] (store/-slot-get (:base this)))
+  (-slot-cas! [this expected new] (store/-slot-cas! (:base this) expected new)))

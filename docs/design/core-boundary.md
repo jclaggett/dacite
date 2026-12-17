@@ -162,6 +162,7 @@ above, so it is `host` until those dependencies are `core`.
 | `dacite.store.chunk` | `host` | `impl/clojure/src/dacite/store/chunk.cljc` | Chunked overlay. Requires `dacite.store`, `dacite.store.pack`, and `dacite.rooted.gc`. |
 | `dacite.store.client-cache` | `host` | `impl/clojure/src/dacite/store/client_cache.cljc` | Client cache policies. Requires `dacite.store`, `dacite.store.pack`, and `dacite.rooted.gc`. |
 | `dacite.store.lru` | `host` | `impl/clojure/src/dacite/store/lru.cljc` | LRU content store over `IStore`. Requires `dacite.store`. |
+| `dacite.store.slot` | `host` | `impl/clojure/src/dacite/store/slot.cljc` | Reserved root slot: read, compare-and-set, and in-process watches. Requires `dacite.store`. |
 | `dacite.store.sync` | `host` | `impl/clojure/src/dacite/store/sync.cljc` | Copy a reachable subgraph. Requires `dacite.store`, `dacite.store.pack`, and `dacite.rooted.gc`. |
 | `dacite.value.hamt` | `host` | `impl/clojure/src/dacite/value/hamt.cljc` | HAMT math goes through `dacite.host` and the file has no host marker. Requires `dacite.hash`, `dacite.store`, and `dacite.value.types`. |
 

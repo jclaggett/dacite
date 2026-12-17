@@ -350,3 +350,10 @@
    (collect-garbage! rs (root rs)))
   ([rs root-hash]
    (gc/collect-garbage! (:content rs) root-hash)))
+
+;; The reserved root slot lives in the content store.
+(extend-type RootedStore
+  store/ISlot
+  (-slot-id [this] (store/-slot-id (:content this)))
+  (-slot-get [this] (store/-slot-get (:content this)))
+  (-slot-cas! [this expected new] (store/-slot-cas! (:content this) expected new)))

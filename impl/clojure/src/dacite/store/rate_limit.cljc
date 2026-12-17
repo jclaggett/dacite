@@ -178,3 +178,9 @@
         st @(:state s)
         now (long (now-fn))]
     (refill (:tokens st) (:last-ms st) now capacity rate)))
+
+(extend-type RateLimitStore
+  store/ISlot
+  (-slot-id [this] (store/-slot-id (:inner this)))
+  (-slot-get [this] (store/-slot-get (:inner this)))
+  (-slot-cas! [this expected new] (store/-slot-cas! (:inner this) expected new)))

@@ -18,7 +18,9 @@
             [clojure.java.io :as io]
             [clojure.edn :as edn]
             [clojure.string :as str])
-  (:import [java.io File]))
+  (:import [java.io File]
+           [java.nio.channels FileChannel]
+           [java.nio.file StandardOpenOption]))
 
 ;; nbb writes 64-bit words as #dacite/u64 "…"; accept them so a store
 ;; directory can be opened from either host. An entry holds long words
@@ -78,6 +80,17 @@
         (throw (store/store-format-mismatch (.getPath dir) nil))
         (spit tag-file (str store/store-format "\n"))))))
 
+(def ^:private slot-file-name
+  "The reserved root slot lives in `{base}/ROOT.edn`, at the top of the
+   store directory, outside the ab/cd/<hex>.edn layout of content."
+  "ROOT.edn")
+
+(defn- content-file?
+  "True for a content entry file: an .edn file that is not the slot."
+  [^File f]
+  (and (.isFile f) (.endsWith (.getName f) ".edn")
+       (not= (.getName f) slot-file-name)))
+
 (defrecord FileStore [base-dir]
   store/IStore
   (s-get [_ h]
@@ -102,8 +115,9 @@
     (store/completed this))
 
   (s-reset [this]
+    ;; The reserved slot stays.
     (doseq [^File f (file-seq base-dir)
-            :when (and (.isFile f) (.endsWith (.getName f) ".edn"))]
+            :when (content-file? f)]
       (.delete f))
     (store/completed this))
 
@@ -112,7 +126,7 @@
     ;; Filenames are the hashes. Node files that are kept are not read.
     (let [removed (volatile! 0)]
       (doseq [^File f (file-seq base-dir)
-              :when (and (.isFile f) (.endsWith (.getName f) ".edn"))
+              :when (content-file? f)
               :let [hex (subs (.getName f) 0 64)]
               :when (not (contains? live hex))]
         (.delete f)
@@ -122,7 +136,7 @@
   store/ILocalStats
   (local-stats [this]
     (let [files (filterv (fn [^File f]
-                           (and (.isFile f) (.endsWith (.getName f) ".edn")))
+                           (content-file? f))
                          (file-seq base-dir))]
       (store/completed
        (reduce (fn [acc ^File f]
@@ -134,6 +148,64 @@
                        (update :wire-bytes + (bytes/wire-bytes v)))))
                {:entries 0 :edn-bytes 0 :wire-bytes 0}
                files)))))
+
+;; =============================================================================
+;; Reserved root slot (the key "root")
+;; =============================================================================
+
+
+(def ^:private slot-locks
+  ;; canonical directory -> lock object, shared by stores of that directory
+  (atom {}))
+
+(defn- slot-lock [^File base-dir]
+  (let [k (.getCanonicalPath base-dir)]
+    (or (get @slot-locks k)
+        (get (swap! slot-locks (fn [m] (if (contains? m k) m (assoc m k (Object.))))) k))))
+
+(defmacro ^:private with-slot-lock
+  "Run body holding this process's lock for the directory and an exclusive
+   OS file lock (`SLOT.lock`), so a slot compare-and-set is atomic across
+   threads and processes."
+  [base-dir & body]
+  `(let [^File base# ~base-dir]
+     (locking (slot-lock base#)
+       (with-open [ch# (FileChannel/open (.toPath (io/file base# "SLOT.lock"))
+                                        (into-array StandardOpenOption
+                                                    [StandardOpenOption/CREATE
+                                                     StandardOpenOption/WRITE]))]
+         (with-open [_lock# (.lock ch#)]
+           ~@body)))))
+
+(defn- read-slot [^File base-dir]
+  (let [f (io/file base-dir slot-file-name)]
+    (when (.exists f)
+      (:slot (read-edn (slurp f))))))
+
+(defn- write-slot! [^File base-dir v]
+  (let [f (io/file base-dir slot-file-name)
+        tmp (File. (str (.getPath f) ".tmp"))]
+    (if (nil? v)
+      (when (.exists f) (.delete f))
+      (do (spit tmp (pr-str (tag-byte-arrays {:slot v})))
+          (java.nio.file.Files/move (.toPath tmp) (.toPath f)
+                                   (into-array java.nio.file.CopyOption
+                                               [java.nio.file.StandardCopyOption/REPLACE_EXISTING
+                                                java.nio.file.StandardCopyOption/ATOMIC_MOVE]))))))
+
+(extend-type FileStore
+  store/ISlot
+  (-slot-id [this] [:file (.getCanonicalPath ^File (:base-dir this))])
+  (-slot-get [this]
+    (with-slot-lock (:base-dir this)
+      (read-slot (:base-dir this))))
+  (-slot-cas! [this expected new]
+    (with-slot-lock (:base-dir this)
+      (let [old (read-slot (:base-dir this))]
+        (if (= expected old)
+          (do (write-slot! (:base-dir this) new)
+              [true old new])
+          [false old old])))))
 
 (defn file-store
   "Create a file-based content-addressed store."

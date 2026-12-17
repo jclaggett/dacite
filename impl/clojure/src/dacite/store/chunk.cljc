@@ -171,3 +171,10 @@
   "Reachable exploded hashes in the overlay from `root-h`."
   [cs root-h]
   (count (gc/mark-reachable (overlay cs) root-h)))
+
+;; The reserved root slot lives in the durable inner store.
+(extend-type ChunkedStore
+  store/ISlot
+  (-slot-id [this] (store/-slot-id (inner this)))
+  (-slot-get [this] (store/-slot-get (inner this)))
+  (-slot-cas! [this expected new] (store/-slot-cas! (inner this) expected new)))

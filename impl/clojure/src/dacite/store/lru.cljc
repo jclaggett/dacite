@@ -36,6 +36,13 @@
   [{:keys [by-tick]}]
   (when-let [[_ k] (first by-tick)] k))
 
+(defn- content-count
+  "Entries other than the reserved slot. The slot does not count toward
+   the capacity, and it is never in `order`, so it is never a victim."
+  [data]
+  (cond-> (count @data)
+    (contains? @data store/slot-key) dec))
+
 (defrecord LruStore [capacity data order]
   store/IStore
   (s-get [_ h]
@@ -48,7 +55,7 @@
   (s-put [this h value]
     (let [k (store/mkey h)
           new-key? (not (contains? @data k))]
-      (when (and new-key? (pos? capacity) (>= (count @data) capacity))
+      (when (and new-key? (pos? capacity) (>= (content-count data) capacity))
         (when-let [victim (least-recent @order)]
           (swap! data dissoc victim)
           (swap! order drop-order victim)))
@@ -62,11 +69,12 @@
   (s-delete [this h]
     (let [k (store/mkey h)]
       (swap! data dissoc k)
-      (swap! order drop-order k)
-      (store/completed this)))
+      (swap! order drop-order k))
+    (store/completed this))
 
   (s-reset [this]
-    (reset! data {})
+    ;; The reserved slot stays.
+    (swap! data #(select-keys % [store/slot-key]))
     (reset! order empty-order)
     (store/completed this))
 
@@ -75,7 +83,9 @@
     ;; `live` is hex. A key is an `mkey`: already hex on ClojureScript,
     ;; a hash vector on the JVM.
     (let [drop (filterv (fn [k]
-                          (not (contains? live (if (string? k) k (store/hash->hex k)))))
+                          (let [hex (if (string? k) k (store/hash->hex k))]
+                            (and (not (contains? live hex))
+                                 (not= k store/slot-key))))
                         (keys @data))]
       (doseq [k drop]
         (swap! data dissoc k)
@@ -87,6 +97,20 @@
     (let [m @data]
       (store/completed {:entries (count m)
                         :edn-bytes (reduce (fn [n v] (+ n (count (pr-str v)))) 0 (vals m))}))))
+
+(extend-type LruStore
+  store/ISlot
+  (-slot-id [this] (:data this))
+  (-slot-get [this] (get @(:data this) store/slot-key))
+  (-slot-cas! [this expected new]
+    (let [k store/slot-key
+          [before _] (swap-vals! (:data this)
+                                 (fn [m]
+                                   (if (= expected (get m k))
+                                     (if (nil? new) (dissoc m k) (assoc m k new))
+                                     m)))
+          old (get before k)]
+      (if (= expected old) [true old new] [false old old]))))
 
 (defn lru-store
   "Create an LRU-bounded in-memory store. capacity 0 means unbounded."
