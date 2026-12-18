@@ -124,6 +124,29 @@
 
 (declare export-entry!)
 
+(defn- bad-name?
+  "True if entry name `nm` is not a single safe path segment: not a
+   string, empty, `.` or `..`, or containing `/`, `\\` or NUL."
+  [nm]
+  (or (not (string? nm))
+      (= nm "")
+      (= nm ".")
+      (= nm "..")
+      (str/includes? nm "/")
+      (str/includes? nm "\\")
+      (str/includes? nm (str (char 0)))))
+
+(defn- validate-names!
+  "Throw if any entry name in directory value `v`, at any depth, is not a
+   safe path segment. Does nothing for a value that is not a map."
+  [v]
+  (when (and v (dir-value? v))
+    (doseq [[nm child] (entries v)]
+      (when (bad-name? nm)
+        (throw (ex-info (str "dsync export: invalid entry name " (pr-str nm))
+                        {:name nm})))
+      (validate-names! child))))
+
 (defn- export-dir! [report p parts new old]
   (when-not (= :dir (fs/kind p))
     (remove-at! report p parts)
@@ -164,9 +187,18 @@
    entries missing from `new` are deleted. Extra files already in `dir`
    that `old` does not name are left alone.
 
+   Every entry name in `new` and `old`, at any depth, must be a single
+   path segment: not empty, `.` or `..`, and without `/`, `\\` or NUL.
+   Otherwise export! throws ex-info with {:name ...} before any write or
+   delete.
+
    Returns {:written [rel-path ...] :deleted [rel-path ...]
             :skipped [rel-path ...]}, paths relative to `dir` with `/`."
   [dir new old]
+  ;; Check every name in `new` and `old` before touching the filesystem,
+  ;; so a bad value leaves `dir` untouched.
+  (validate-names! new)
+  (validate-names! old)
   (let [report (atom {:written [] :deleted [] :skipped []})]
     (export-dir! report dir [] new old)
     (-> @report

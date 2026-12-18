@@ -21,6 +21,8 @@
 (deftest dsync-file-file-dir-swaps-and-stale-seq (run-check "dsync-file-file-dir-swaps-and-stale-seq"))
 (deftest dsync-lmdb-file-dir-swaps-and-stale-seq (run-check "dsync-lmdb-file-dir-swaps-and-stale-seq"))
 
+(deftest dsync-export-rejects-unsafe-names (run-check "dsync-export-rejects-unsafe-names"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

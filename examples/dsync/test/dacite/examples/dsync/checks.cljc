@@ -221,10 +221,44 @@
                   (is (= root-before (get (d/published-record st) "root"))))
                 (finally (close-if-lmdb env kind st))))))))
 
+(defn dsync-export-rejects-unsafe-names
+  "Export must reject entry names that could leave the target directory,
+   before it writes or deletes anything."
+  [env]
+  (let [base ((:tmp-dir env) "dacite-dsync-names-")
+        dst (fs/join base "dst")
+        outside (fs/join base "evil")
+        st (store/mem-store)
+        blob (value/blob st (text-bytes "x"))
+        thrown (fn [f]
+                 (try (f) nil
+                      (catch #?(:clj clojure.lang.ExceptionInfo :cljs :default) e
+                        (ex-data e))))]
+    (try
+      (fs/mkdirs! dst)
+      (put! dst "keep.txt" (text-bytes "keep"))
+      (doseq [bad ["../evil" ".." "." "" "a/b" "a\\b" (str "a" (char 0) "b")]]
+        (let [new (value/map st "ok.txt" blob bad blob)]
+          (is (= {:name bad} (thrown #(d/export! dst new nil))) (str "new name " (pr-str bad)))))
+      ;; nested bad name
+      (let [new (value/map st "sub" (value/map st "../evil" blob))]
+        (is (= {:name "../evil"} (thrown #(d/export! dst new nil))) "nested bad name"))
+      ;; bad name only in `old`, which would drive a delete
+      (let [new (value/map st "keep.txt" blob)
+            old (value/map st "../evil" blob "keep.txt" blob)]
+        (is (= {:name "../evil"} (thrown #(d/export! dst new old))) "bad name in old"))
+      (is (nil? (fs/kind outside)) "nothing created outside the target")
+      (is (= ["keep.txt"] (listing dst)) "target untouched")
+      (is (= [107 101 101 112] (slurp-vec dst "keep.txt")))
+      (finally
+        ((:rm-rf env) base)))))
+
 (def checks
-  (into {}
+  (merge
+   (into {}
         (for [[nm f] [["round-trip" dsync-round-trip]
                       ["second-sync-touches-only-changes" dsync-second-sync-touches-only-changes]
                       ["file-dir-swaps-and-stale-seq" dsync-file-dir-swaps-and-stale-seq]]
               kind [:file :lmdb]]
-          [(str "dsync-" (clojure.core/name kind) "-" nm) (fn [env] (f env kind))])))
+          [(str "dsync-" (clojure.core/name kind) "-" nm) (fn [env] (f env kind))]))
+   {"dsync-export-rejects-unsafe-names" dsync-export-rejects-unsafe-names}))
