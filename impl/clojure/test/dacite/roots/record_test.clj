@@ -26,6 +26,9 @@
 (deftest file-record-persists (run-check "file-record-persists"))
 (deftest lmdb-record-persists (run-check "lmdb-record-persists"))
 
+(deftest file-slot-root-survives-root-commit (run-check "file-slot-root-survives-root-commit"))
+(deftest lmdb-slot-root-survives-root-commit (run-check "lmdb-slot-root-survives-root-commit"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

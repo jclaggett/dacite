@@ -140,7 +140,8 @@
   "Write pack items for `new` before the cell, then drop extras after.
 
    Additive put first so a crash still leaves the previous inner tree.
-   Retain after the cell so a crash leaves debris, not a missing root."
+   Retain after the cell so a crash leaves debris, not a missing root.
+   The retain also keeps what the signed slot root reaches."
   [content new]
   (when (and new (chunk/chunked-store? content))
     (let [{:keys [keep]} (chunk/put-reachable! content new)]
@@ -150,7 +151,8 @@
   (let [keep (persist-chunked! (:content this) new)]
     (rc-put! (:cell this) new)
     (when keep
-      (chunk/retain-inner! (:content this) keep)))
+      (chunk/retain-inner! (:content this)
+                           (chunk/keep-with-slot-root! (:content this) keep))))
   (doseq [[k f] @(:watches this)]
     (f k this old new))
   new)

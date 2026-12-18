@@ -33,6 +33,7 @@
     "lmdb:v1": "LMDB_DATA_V1=true npx --yes node-gyp rebuild --directory node_modules/lmdb",
     "store:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.store.durable-cljs-test",
     "storage:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.store.storage-cljs-test",
+    "dsync:test": "nbb -cp impl/clojure/src:impl/clojure/test:examples/dsync/src:examples/dsync/test -m dacite.examples.dsync.cljs-test",
     "store-units:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.store.store-units-cljs-test",
     "rooted:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.rooted-cljs-test",
     "value:test": "nbb -cp impl/clojure/src:impl/clojure/test -m dacite.value-cljs-test",

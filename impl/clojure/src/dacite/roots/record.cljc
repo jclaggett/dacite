@@ -20,6 +20,7 @@
    keys may write) is the authorizer hook, a later slice."
   (:require [dacite.crypto.ed25519 :as ed]
             [dacite.store :as store]
+            [dacite.store.chunk :as chunk]
             [dacite.store.slot :as slot]
             [dacite.wire.binary :as bin]))
 
@@ -129,6 +130,18 @@
   #?(:clj (pos? (compare (->big a) (->big b)))
      :cljs (> (->big a) (->big b))))
 
+(defn- persist-root!
+  "On a chunked (disk) store, write the pack items reachable from the
+   record's root to inner, additively, before the slot names it. Disk
+   stores keep new nodes in a mem overlay until a root commit writes them,
+   and the slot is not a root commit. A nil root writes nothing."
+  [st r]
+  (let [c (if (chunk/chunked-store? st) st (:content st))
+        hex (get r "root")]
+    (when (and hex c (chunk/chunked-store? c)
+               (satisfies? store/ISlot (chunk/inner c)))
+      (chunk/put-reachable! c (store/hex->hash hex)))))
+
 (defn cas-record!
   "Write signed record `r` to the reserved slot of `st`.
 
@@ -137,6 +150,10 @@
    - `:bad-signature`  the signature does not verify with the record's key
    - `:stale-seq`      the slot holds a record whose seq is >= r's seq
    - `:slot-conflict`  another writer kept changing the slot
+
+   On a chunked store, the items reachable from the record's root are
+   written to disk before the slot, so the published root survives a
+   reopen.
 
    An unset slot accepts any valid record. A stored value that is not a
    well-formed record counts as unset for the seq rule, and is replaced."
@@ -150,11 +167,13 @@
             old-seq (when (signed-record? old) (get old "seq"))]
         (if (and old-seq (not (seq-greater? (get r "seq") old-seq)))
           {:ok false :reason :stale-seq}
-          (if (slot/cas-slot! st old r)
-            {:ok true :record r}
+          (do
+            (persist-root! st r)
+            (if (slot/cas-slot! st old r)
+              {:ok true :record r}
             (if (< tries 100)
               (recur (inc tries))
-              {:ok false :reason :slot-conflict})))))))
+              {:ok false :reason :slot-conflict}))))))))
 
 (defn get-record
   "The signed record in the slot of `st`, or nil if unset."
