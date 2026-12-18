@@ -14,6 +14,7 @@
             [dacite.store.chunk :as chunk]
             [dacite.store.lru :as lru]
             [dacite.store.slot :as slot]
+            [dacite.store.slot-value :refer [slot-value=]]
             [dacite.value :as v]))
 
 (defn- content
@@ -261,6 +262,26 @@
         (close-lmdb env rs)
         ((:rm-rf env) dir)))))
 
+(defn- plain-bytes
+  "Host bytes that are not a Buffer on nbb (a plain Uint8Array, as in a
+   browser build)."
+  [xs]
+  #?(:clj (bytes-of xs)
+     :cljs (js/Uint8Array.from (clj->js xs))))
+
+(defn slot-value-sets-match-one-to-one
+  [_]
+  ;; Two equal elements of one set cannot both match one element of the other.
+  (let [one-a (bytes-of [1]) one-b (bytes-of [1]) one-c (bytes-of [1])
+        two-a (bytes-of [2]) two-b (bytes-of [2])]
+    (is (false? (slot-value= (hash-set one-a one-b) (hash-set one-c two-a))))
+    (is (false? (slot-value= (hash-set one-c two-a) (hash-set one-a one-b))))
+    (is (true? (slot-value= (hash-set one-a one-b two-a)
+                            (hash-set two-b one-c (bytes-of [1]))))))
+  ;; A plain Uint8Array compares by content, like a Buffer.
+  (is (true? (slot-value= {"k" (plain-bytes [7 8])} {"k" (bytes-of [7 8])})))
+  (is (false? (slot-value= {"k" (plain-bytes [7 8])} {"k" (bytes-of [7 9])}))))
+
 (def checks
   {"mem-slot-cas" mem-slot-cas
    "mem-slot-hidden-from-store-ops" mem-slot-hidden-from-store-ops
@@ -277,4 +298,5 @@
    "rooted-and-lens-share-the-slot" rooted-and-lens-share-the-slot
    "mem-slot-bytes-cas-by-value" mem-slot-bytes-cas-by-value
    "file-slot-bytes-cas-by-value" file-slot-bytes-cas-by-value
-   "lmdb-slot-bytes-cas-by-value" lmdb-slot-bytes-cas-by-value})
+   "lmdb-slot-bytes-cas-by-value" lmdb-slot-bytes-cas-by-value
+   "slot-value-sets-match-one-to-one" slot-value-sets-match-one-to-one})

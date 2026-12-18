@@ -10,7 +10,8 @@
 
 (defn- bytes-like? [x]
   #?(:clj (bytes? x)
-     :cljs (or (js/Buffer.isBuffer x) (instance? js/Uint8Array x))))
+     ;; Buffer is a Uint8Array, and browser builds have no js/Buffer.
+     :cljs (instance? js/Uint8Array x)))
 
 (defn- byte-at [x i]
   #?(:clj (bit-and 0xff (aget ^bytes x (int i)))
@@ -36,8 +37,15 @@
          (every? (fn [k] (and (contains? b k) (slot-value= (get a k) (get b k))))
                  (keys a)))
     (and (set? a) (set? b))
+    ;; One-to-one: each element of b matches at most one element of a.
+    ;; slot-value= is an equivalence, so greedy removal is exact.
     (and (= (count a) (count b))
-         (every? (fn [x] (boolean (some #(slot-value= x %) b))) a))
+         (loop [xs (seq a) ys (vec b)]
+           (if-let [[x & more] xs]
+             (let [i (first (keep-indexed #(when (slot-value= x %2) %1) ys))]
+               (and (some? i)
+                    (recur more (into (subvec ys 0 i) (subvec ys (inc i))))))
+             true)))
     (and (sequential? a) (sequential? b))
     (and (= (count a) (count b))
          (every? true? (map slot-value= a b)))

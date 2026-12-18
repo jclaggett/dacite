@@ -33,6 +33,7 @@
 (deftest mem-slot-bytes-cas-by-value (run-check "mem-slot-bytes-cas-by-value"))
 (deftest file-slot-bytes-cas-by-value (run-check "file-slot-bytes-cas-by-value"))
 (deftest lmdb-slot-bytes-cas-by-value (run-check "lmdb-slot-bytes-cas-by-value"))
+(deftest slot-value-sets-match-one-to-one (run-check "slot-value-sets-match-one-to-one"))
 
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
