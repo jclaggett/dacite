@@ -19,7 +19,6 @@
             [dacite.examples.dsync.fs :as fs]
             [dacite.roots.record :as rec]
             [dacite.store :as store]
-            [dacite.store.chunk :as chunk]
             [dacite.value :as v]))
 
 (defn- content [st] (:content st))
@@ -82,14 +81,9 @@
    added: {:ok true :record r :value m} or {:ok false :reason k}."
   [st dir kp]
   (let [m (import-dir st dir)
-        c (content st)]
-    ;; Disk memories keep new nodes in a mem overlay until a root commit
-    ;; writes them. The slot is not a root commit, so write the pack items
-    ;; of the imported tree first, additively, before the slot names it.
-    (when (chunk/chunked-store? c)
-      (chunk/put-reachable! c (v/hash m)))
-    (let [r (rec/sign-record kp (v/hash m) (next-seq st))]
-      (assoc (rec/cas-record! st r) :value m))))
+        ;; cas-record! writes the tree to disk before the slot names it.
+        r (rec/sign-record kp (v/hash m) (next-seq st))]
+    (assoc (rec/cas-record! st r) :value m)))
 
 ;; =============================================================================
 ;; Export

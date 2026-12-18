@@ -253,6 +253,29 @@
       (finally
         ((:rm-rf env) base)))))
 
+(defn dsync-published-tree-survives-root-write
+  "A published tree stays readable after an ordinary root write on the
+   same memory and a reopen."
+  [env kind]
+  (with-memory env kind
+    (fn [kind src dst open]
+      (seed! src)
+      (let [kp (ed/generate-keypair)
+            st (open)]
+        (try
+          (is (true? (:ok (d/publish! st src kp))) (str kind " publish"))
+          (store/set-root! st (value/hash (value/map (:content st) "unrelated" 1)))
+          (finally (close-if-lmdb env kind st))))
+      (let [st (open)]
+        (try
+          (let [out (d/export-published! st dst nil)]
+            (is (= [] (:deleted out)))
+            (is (= seeded-listing (listing dst)) (str kind " listing"))
+            (is (same-tree? src dst) (str kind " export after set-root! and reopen")))
+          (catch #?(:clj Throwable :cljs :default) e
+            (is false (str kind " export threw " #?(:clj (.getMessage e) :cljs (.-message e)))))
+          (finally (close-if-lmdb env kind st)))))))
+
 (def checks
   (merge
    (into {}
@@ -261,4 +284,8 @@
                       ["file-dir-swaps-and-stale-seq" dsync-file-dir-swaps-and-stale-seq]]
               kind [:file :lmdb]]
           [(str "dsync-" (clojure.core/name kind) "-" nm) (fn [env] (f env kind))]))
-   {"dsync-export-rejects-unsafe-names" dsync-export-rejects-unsafe-names}))
+   {"dsync-export-rejects-unsafe-names" dsync-export-rejects-unsafe-names}
+   (into {}
+         (for [kind [:file :lmdb]]
+           [(str "dsync-" (clojure.core/name kind) "-published-tree-survives-root-write")
+            (fn [env] (dsync-published-tree-survives-root-write env kind))]))))

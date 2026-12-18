@@ -73,8 +73,6 @@ runs `dsync:test`.
 dsync uses public namespaces (`dacite.store`, `dacite.value`,
 `dacite.roots.record`) except for these internals:
 
-- `dacite.store.chunk/put-reachable!` and `chunked-store?`, to persist the
-  imported tree before the slot names it. There is no public flush.
 - `dacite.value.types/entry-data` and `dacite.store/require-node`, to walk
   a blob's finger tree.
 - The tests read `:inner` of the content store to close LMDB.

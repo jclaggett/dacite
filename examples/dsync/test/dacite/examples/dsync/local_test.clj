@@ -23,6 +23,9 @@
 
 (deftest dsync-export-rejects-unsafe-names (run-check "dsync-export-rejects-unsafe-names"))
 
+(deftest dsync-file-published-tree-survives-root-write (run-check "dsync-file-published-tree-survives-root-write"))
+(deftest dsync-lmdb-published-tree-survives-root-write (run-check "dsync-lmdb-published-tree-survives-root-write"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)
