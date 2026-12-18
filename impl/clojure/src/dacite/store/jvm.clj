@@ -25,6 +25,7 @@
    Intentionally out of the pure portable core so SCI/nbb never loads
    java.nio / LMDB."
   (:require [dacite.store :as store]
+            [dacite.store.slot-value :as slot]
             [dacite.store.bytes :as bytes]
             [dacite.store.file :as file]
             [dacite.rooted :as rooted]
@@ -236,7 +237,7 @@
       ;; threads and processes.
       (with-open [txn (.txnWrite env)]
         (let [old (slot-decode (.get db txn (slot-key-buf)))]
-          (if (= expected old)
+          (if (slot/slot-value= expected old)
             (do (if (nil? new)
                   (.delete db txn (slot-key-buf))
                   (.put db txn (slot-key-buf) (slot-encode new) (make-array PutFlags 0)))

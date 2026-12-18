@@ -13,6 +13,7 @@
    LMDB lives in dacite.store.jvm — keep this ns free of native deps so
    babashka can load it."
   (:require [dacite.store :as store]
+            [dacite.store.slot-value :as slot]
             [dacite.store.bytes :as bytes]
             [dacite.wire :as wire]
             [clojure.java.io :as io]
@@ -202,7 +203,7 @@
   (-slot-cas! [this expected new]
     (with-slot-lock (:base-dir this)
       (let [old (read-slot (:base-dir this))]
-        (if (= expected old)
+        (if (slot/slot-value= expected old)
           (do (write-slot! (:base-dir this) new)
               [true old new])
           [false old old])))))

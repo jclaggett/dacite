@@ -18,7 +18,8 @@
    (`path` is a Dacite vector, or a host seq).
    Internals: mem-store, rooted-store, hash→hex, mkey, sync-reachable!."
   (:refer-clojure :exclude [await])
-  (:require [dacite.hash :as hash]))
+  (:require [dacite.hash :as hash]
+            [dacite.store.slot-value :refer [slot-value=]]))
 
 ;; =============================================================================
 ;; Hash utilities (re-exported from dacite.hash)
@@ -256,11 +257,11 @@
           ;; One swap: the decision and the write happen on the same map.
           [before _] (swap-vals! (:data this)
                                      (fn [m]
-                                       (if (= expected (get m k))
+                                       (if (slot-value= expected (get m k))
                                          (if (nil? new) (dissoc m k) (assoc m k new))
                                          m)))
           old (get before k)]
-      (if (= expected old)
+      (if (slot-value= expected old)
         [true old new]
         [false old old]))))
 

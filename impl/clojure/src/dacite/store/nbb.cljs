@@ -17,6 +17,7 @@
    #dacite/u64 \"…\" tagged literals for EDN round-trip."
   (:require [clojure.edn :as edn]
             [dacite.store :as store]
+            [dacite.store.slot-value :as slot]
             [dacite.store.bytes :as bytes]))
 
 (def ^:private fs (js/require "fs"))
@@ -228,7 +229,7 @@
     (with-slot-lock (:base this)
       (fn []
         (let [old (read-slot (:base this))]
-          (if (= expected old)
+          (if (slot/slot-value= expected old)
             (do (write-slot! (:base this) new)
                 [true old new])
             [false old old]))))))

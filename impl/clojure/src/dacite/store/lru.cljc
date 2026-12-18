@@ -6,7 +6,8 @@
    ClojureScript. On nbb a hash is a vector of BigInts. An array map
    holds eight of those. The ninth put promotes the map, and SCI will
    not hash a BigInt."
-  (:require [dacite.store :as store]))
+  (:require [dacite.store :as store]
+            [dacite.store.slot-value :refer [slot-value=]]))
 
 ;; Recency order: each key carries the tick of its last touch, from a
 ;; monotonic counter, and `:by-tick` (a sorted map, tick -> key) yields the
@@ -106,11 +107,11 @@
     (let [k store/slot-key
           [before _] (swap-vals! (:data this)
                                  (fn [m]
-                                   (if (= expected (get m k))
+                                   (if (slot-value= expected (get m k))
                                      (if (nil? new) (dissoc m k) (assoc m k new))
                                      m)))
           old (get before k)]
-      (if (= expected old) [true old new] [false old old]))))
+      (if (slot-value= expected old) [true old new] [false old old]))))
 
 (defn lru-store
   "Create an LRU-bounded in-memory store. capacity 0 means unbounded."

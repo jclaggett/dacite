@@ -24,6 +24,7 @@
   (:require [dacite.host :as host]
             [dacite.rooted :as rooted]
             [dacite.store :as store]
+            [dacite.store.slot-value :as slot]
             [dacite.store.bytes :as bytes]
             [dacite.wire.binary :as bin]
             [dacite.wire :as wire]))
@@ -155,7 +156,7 @@
       (.transactionSync (:env this)
         (fn []
           (let [old (slot-decode (.get db (slot-buf)))]
-            (if (= expected old)
+            (if (slot/slot-value= expected old)
               (do (if (nil? new)
                     (.removeSync db (slot-buf))
                     (.putSync db (slot-buf) (js/Buffer.from (wire/write-edn {:slot new}) "utf8")))
