@@ -221,6 +221,46 @@
     (is (= 7 (slot/get-slot (store/lens rs ["a"]))))
     (is (= 7 (slot/get-slot (:content rs))))))
 
+(defn- bytes-of [xs]
+  #?(:clj (byte-array (map unchecked-byte xs))
+     :cljs (js/Buffer.from (clj->js xs))))
+
+(defn- exercise-bytes-cas
+  "CAS a value that holds host bytes, using the value read back as
+   `expected`. Slot CAS compares by value, so this succeeds."
+  [st]
+  (let [v1 {"k" (bytes-of [1 2 3]) :v [(bytes-of [4])]}
+        v2 {"k" (bytes-of [1 2 3]) :v [(bytes-of [5])]}
+        wrong {"k" (bytes-of [9 2 3]) :v [(bytes-of [4])]}]
+    (is (true? (slot/cas-slot! st nil v1)))
+    (is (false? (slot/cas-slot! st wrong :no)))
+    (is (false? (slot/cas-slot! st (bytes-of [1 2 3]) :no)))
+    (is (true? (slot/cas-slot! st (slot/get-slot st) v2)))
+    (is (true? (slot/cas-slot! st {"k" (bytes-of [1 2 3]) :v [(bytes-of [5])]} :done)))
+    (is (= :done (slot/get-slot st)))))
+
+(defn mem-slot-bytes-cas-by-value
+  [_]
+  (exercise-bytes-cas (store/mem-store)))
+
+(defn file-slot-bytes-cas-by-value
+  [env]
+  (let [dir ((:tmp-dir env) "dacite-slot-bytes-file-")]
+    (try
+      (exercise-bytes-cas (store/file dir))
+      (finally
+        ((:rm-rf env) dir)))))
+
+(defn lmdb-slot-bytes-cas-by-value
+  [env]
+  (let [dir ((:tmp-dir env) "dacite-slot-bytes-lmdb-")
+        rs (store/lmdb dir)]
+    (try
+      (exercise-bytes-cas rs)
+      (finally
+        (close-lmdb env rs)
+        ((:rm-rf env) dir)))))
+
 (def checks
   {"mem-slot-cas" mem-slot-cas
    "mem-slot-hidden-from-store-ops" mem-slot-hidden-from-store-ops
@@ -234,4 +274,7 @@
    "cas-slot-alone-does-not-keep-watch-tables" cas-slot-alone-does-not-keep-watch-tables
    "add-then-remove-watch-restores-watch-tables" add-then-remove-watch-restores-watch-tables
    "file-slot-lives-in-root-edn" file-slot-lives-in-root-edn
-   "rooted-and-lens-share-the-slot" rooted-and-lens-share-the-slot})
+   "rooted-and-lens-share-the-slot" rooted-and-lens-share-the-slot
+   "mem-slot-bytes-cas-by-value" mem-slot-bytes-cas-by-value
+   "file-slot-bytes-cas-by-value" file-slot-bytes-cas-by-value
+   "lmdb-slot-bytes-cas-by-value" lmdb-slot-bytes-cas-by-value})

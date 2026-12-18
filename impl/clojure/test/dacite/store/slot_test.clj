@@ -30,6 +30,9 @@
 (deftest add-then-remove-watch-restores-watch-tables (run-check "add-then-remove-watch-restores-watch-tables"))
 (deftest file-slot-lives-in-root-edn (run-check "file-slot-lives-in-root-edn"))
 (deftest rooted-and-lens-share-the-slot (run-check "rooted-and-lens-share-the-slot"))
+(deftest mem-slot-bytes-cas-by-value (run-check "mem-slot-bytes-cas-by-value"))
+(deftest file-slot-bytes-cas-by-value (run-check "file-slot-bytes-cas-by-value"))
+(deftest lmdb-slot-bytes-cas-by-value (run-check "lmdb-slot-bytes-cas-by-value"))
 
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))

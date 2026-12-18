@@ -70,7 +70,10 @@
   "Compare-and-set the reserved slot. Succeeds only when the slot's value
    equals `expected` (nil when unset). `new` nil clears the slot.
    Returns true on success, false on mismatch. Watches fire on success
-   when the value changed."
+   when the value changed.
+   `expected` is compared by value: host bytes (`byte[]`, `Buffer`,
+   `Uint8Array`), also inside collections, match when their contents
+   match, so a value read back from the slot can be used as `expected`."
   [st expected new]
   (require-slot! st)
   (let [[ok old now] (store/-slot-cas! st expected new)]

@@ -155,22 +155,29 @@
   (let [kp (ed/generate-keypair)
         r (rec/sign-record kp root-a 9)]
     (is (= :ok (reason (rec/cas-record! st r))))
-    (is (= :stale-seq (reason (rec/cas-record! st (rec/sign-record kp root-b 9)))))))
+    (is (= :stale-seq (reason (rec/cas-record! st (rec/sign-record kp root-b 9)))))
+    ;; A second write with a higher seq, after the slot was read back.
+    (is (= :ok (reason (rec/cas-record! st (rec/sign-record kp root-b 10)))))
+    (is (= root-b (get (rec/get-record st) "root")))
+    kp))
 
-(defn- check-reopened [st]
-  (let [g (rec/get-record st)
-        ]
+(defn- check-reopened [st kp]
+  (let [g (rec/get-record st)]
     (is (rec/signed-record? g))
     (is (true? (rec/verify-record g)))
-    (is (= root-a (get g "root")))
-    (is (= 9 (get g "seq")))))
+    (is (= root-b (get g "root")))
+    (is (= 10 (get g "seq")))
+    ;; A higher-seq write after the reopen.
+    (is (= :stale-seq (reason (rec/cas-record! st (rec/sign-record kp root-a 10)))))
+    (is (= :ok (reason (rec/cas-record! st (rec/sign-record kp root-a 11)))))
+    (is (= root-a (get (rec/get-record st) "root")))))
 
 (defn file-record-persists
   [env]
   (let [dir ((:tmp-dir env) "dacite-record-file-")]
     (try
-      (exercise-durable (store/file dir))
-      (check-reopened (store/file dir))
+      (let [kp (exercise-durable (store/file dir))]
+        (check-reopened (store/file dir) kp))
       (finally
         ((:rm-rf env) dir)))))
 
@@ -182,7 +189,7 @@
       (let [rs (store/lmdb dir)]
         (try (exercise-durable rs) (finally (close rs))))
       (let [rs (store/lmdb dir)]
-        (try (check-reopened rs) (finally (close rs))))
+        (try (check-reopened rs (ed/generate-keypair)) (finally (close rs))))
       (finally
         ((:rm-rf env) dir)))))
 
