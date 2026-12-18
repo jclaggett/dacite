@@ -126,6 +126,27 @@
      :keep keep
      :budget b}))
 
+(defn- slot-root-hash
+  "The root hash of the signed record in the reserved slot of `cs`, or nil
+   if the slot is unset, holds no record, or its root is nil."
+  [cs]
+  (let [r (store/-slot-get cs)
+        hex (when (map? r) (get r "root"))]
+    (when (and (string? hex) (= 64 (count hex)))
+      (store/hex->hash hex))))
+
+(defn keep-with-slot-root!
+  "Keep set for a sweep after a root commit: `keep` (the items of the new
+   root cell) plus the items reachable from the root of the signed record
+   in the reserved slot, which are written to inner first if needed.
+
+   The slot root is a second root of the same memory (for example a dsync
+   published tree), so a root commit must not delete it."
+  [cs keep]
+  (if-let [h (slot-root-hash cs)]
+    (into (vec keep) (:keep (put-reachable! cs h)))
+    keep))
+
 (defn retain-inner!
   "Delete inner entries whose hash is not in `keep` (a collection of hash
    vectors or hex keys).
