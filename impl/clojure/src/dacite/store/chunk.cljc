@@ -130,7 +130,8 @@
   "The root hash of the signed record in the reserved slot of `cs`, or nil
    if the slot is unset, holds no record, or its root is nil."
   [cs]
-  (let [r (store/-slot-get cs)
+  ;; The IndexedDB inner store has no slot (no ISlot), so it has no slot root.
+  (let [r (when (satisfies? store/ISlot (inner cs)) (store/-slot-get cs))
         hex (when (map? r) (get r "root"))]
     (when (and (string? hex) (= 64 (count hex)))
       (store/hex->hash hex))))

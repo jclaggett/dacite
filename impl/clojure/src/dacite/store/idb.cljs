@@ -651,7 +651,7 @@
     (cond
       (= @(:durable-cas idb) [expected new])
       (do (when (and new (not @(:retained idb)))
-            (chunk/retain-inner! content (chunk/keep-with-slot-root! content @(:keep idb)))
+            (chunk/retain-inner! content @(:keep idb))
             (reset! (:retained idb) true))
           (reset! (:root idb) new)
           true)

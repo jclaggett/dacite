@@ -138,7 +138,8 @@
   [st r]
   (let [c (if (chunk/chunked-store? st) st (:content st))
         hex (get r "root")]
-    (when (and hex c (chunk/chunked-store? c))
+    (when (and hex c (chunk/chunked-store? c)
+               (satisfies? store/ISlot (chunk/inner c)))
       (chunk/put-reachable! c (store/hex->hash hex)))))
 
 (defn cas-record!
