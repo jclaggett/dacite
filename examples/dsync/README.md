@@ -71,17 +71,12 @@ runs `dsync:test`.
 ## Internals used, and performance
 
 dsync uses public namespaces (`dacite.store`, `dacite.value`,
-`dacite.roots.record`) except for these internals:
+`dacite.roots.record`) except in the tests, which read `:inner` of the
+content store to close LMDB.
 
-- `dacite.value.types/entry-data` and `dacite.store/require-node`, to walk
-  a blob's finger tree.
-- The tests read `:inner` of the content store to close LMDB.
-
-`dacite.value/as-bytes` reads a blob quickly only when the blob is one
-page. For a larger blob it falls back to reading one boxed byte at a
-time, which on nbb takes about 14 s for 64 KiB. dsync therefore reads
-blobs with `dacite.examples.dsync.blob/blob-bytes`, which copies each
-byte run's buffer directly.
+Export reads each file blob with `dacite.value/as-bytes`, which copies
+each byte run's buffer directly, for blobs of many pages as well as one
+page.
 
 Importing a 1 MiB file takes about 7 s on nbb and about 2 s on the JVM.
 The slice 1 tests use a 64 KiB file, which spans many 4 KiB pages, to

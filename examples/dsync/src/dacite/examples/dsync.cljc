@@ -15,7 +15,6 @@
    authorizer. File mtimes, modes and ownership are not stored. Symbolic
    links and other non-regular entries are skipped on import."
   (:require [clojure.string :as str]
-            [dacite.examples.dsync.blob :as blob]
             [dacite.examples.dsync.fs :as fs]
             [dacite.roots.record :as rec]
             [dacite.store :as store]
@@ -113,7 +112,7 @@
     (swap! report update :deleted conj (rel parts))))
 
 (defn- write-file-at! [report p parts blob]
-  (fs/write-file! p (blob/blob->bytes blob))
+  (fs/write-file! p (v/as-bytes blob nil))
   (swap! report update :written conj (rel parts)))
 
 (declare export-entry!)
