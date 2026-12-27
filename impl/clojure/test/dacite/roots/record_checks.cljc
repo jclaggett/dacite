@@ -13,7 +13,8 @@
             [dacite.store :as store]
             [dacite.store.check :refer [is]]
             [dacite.store.chunk :as chunk]
-            [dacite.store.slot :as slot]))
+            [dacite.store.slot :as slot]
+            [dacite.value :as v]))
 
 (def ^:private root-a (apply str (repeat 64 "a")))
 (def ^:private root-b (apply str (repeat 64 "b")))
@@ -193,6 +194,56 @@
       (finally
         ((:rm-rf env) dir)))))
 
+(defn- pattern-bytes [n]
+  #?(:clj (byte-array (map #(unchecked-byte (mod (* % 31) 256)) (range n)))
+     :cljs (js/Buffer.from (clj->js (map #(mod (* % 31) 256) (range n))))))
+
+(defn- alength-or-count [bs] #?(:clj (alength ^bytes bs) :cljs (.-length bs)))
+
+(defn- read-slot-root
+  "The slot root of `st` as [type bytes-or-keys], or the error message."
+  [st]
+  (try
+    (let [m (v/wrap-hash (:content st) (store/hex->hash (get (rec/get-record st) "root")))
+          f (get (into {} (map vector (map v/native (v/keys m)) (v/vals m))) "f")]
+      [(v/type m) (count (v/keys m)) (alength-or-count (v/as-bytes f))])
+    (catch #?(:clj Throwable :cljs :default) e
+      [:threw #?(:clj (.getMessage e) :cljs (.-message e))])))
+
+(defn- slot-root-survives [env kind]
+  (let [dir ((:tmp-dir env) (str "dacite-record-gc-" (name kind) "-"))
+        open (fn [] (if (= kind :file) (store/file dir) (store/lmdb dir)))
+        close (fn [rs] (when (= kind :lmdb) ((:lmdb-close env) (chunk/inner (:content rs)))))
+        kp (ed/generate-keypair)
+        data (pattern-bytes (* 16 1024))]
+    (try
+      (let [st (open)]
+        (try
+          (let [c (:content st)
+                m (v/map c "f" (v/blob c data))
+                h (v/hash m)]
+            ;; No root commit: cas-record! itself must write the tree.
+            (is (= :ok (reason (rec/cas-record! st (rec/sign-record kp h 1)))))
+            ;; An ordinary root write sweeps inner; the slot root must stay.
+            (store/set-root! st (v/hash (v/map c "other" 1)))
+              (store/cas-root! st (store/root st) (v/hash (v/map c "other" 2))))
+          (finally (close st))))
+      (let [st (open)]
+        (try
+          (is (= ["map" 1 (* 16 1024)] (read-slot-root st))
+              (str kind " slot root readable after root writes and reopen"))
+          (finally (close st))))
+      (finally
+        ((:rm-rf env) dir)))))
+
+(defn file-slot-root-survives-root-commit
+  [env]
+  (slot-root-survives env :file))
+
+(defn lmdb-slot-root-survives-root-commit
+  [env]
+  (slot-root-survives env :lmdb))
+
 (def checks
   {"ed25519-sign-and-verify" ed25519-sign-and-verify
    "record-shape-and-signature" record-shape-and-signature
@@ -203,4 +254,6 @@
    "big-seq-compares-as-u64" big-seq-compares-as-u64
    "stored-non-record-counts-as-unset" stored-non-record-counts-as-unset
    "file-record-persists" file-record-persists
-   "lmdb-record-persists" lmdb-record-persists})
+   "lmdb-record-persists" lmdb-record-persists
+   "file-slot-root-survives-root-commit" file-slot-root-survives-root-commit
+   "lmdb-slot-root-survives-root-commit" lmdb-slot-root-survives-root-commit})

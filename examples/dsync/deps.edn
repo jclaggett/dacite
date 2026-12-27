@@ -1,0 +1,3 @@
+;; dsync example. Loaded by impl/clojure's :dev, :test and :lint aliases
+;; as a local dependency, so dsync stays outside the core source tree.
+{:paths ["src" "test"]}
