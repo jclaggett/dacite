@@ -26,6 +26,8 @@
 (deftest dsync-file-published-tree-survives-root-write (run-check "dsync-file-published-tree-survives-root-write"))
 (deftest dsync-lmdb-published-tree-survives-root-write (run-check "dsync-lmdb-published-tree-survives-root-write"))
 
+(deftest dsync-zero-filled-file-round-trip (run-check "dsync-zero-filled-file-round-trip"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

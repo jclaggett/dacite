@@ -276,6 +276,36 @@
             (is false (str kind " export threw " #?(:clj (.getMessage e) :cljs (.-message e)))))
           (finally (close-if-lmdb env kind st)))))))
 
+(defn dsync-zero-filled-file-round-trip
+  "A 64 KiB zero-filled file stores repeated pages (a repeat of refs).
+   Export must read it on the fast path and write host bytes: before the
+   repeat-of-ref fix, nbb spent about 13 s in the boxed fallback and then
+   writeFileSync threw on the PersistentVector it returned."
+  [env]
+  (with-memory env :file
+    (fn [kind src dst open]
+      (let [zeros (bytes-of (repeat (* 64 1024) 0))]
+        (seed! src)
+        (put! src "zeros/sparse.bin" zeros)
+        (let [kp (ed/generate-keypair)
+              st (open)]
+          (try
+            (let [r (d/publish! st src kp)]
+              (is (true? (:ok r)) "publish"))
+            (finally (close-if-lmdb env kind st))))
+        (let [st (open)]
+          (try
+            (let [out (d/export-published! st dst nil)]
+              (is (= (sort (conj seeded-listing "zeros/" "zeros/sparse.bin")) (listing dst))
+                  "listing")
+              (is (= (byte-vec zeros) (slurp-vec dst "zeros/sparse.bin"))
+                  "zero-filled file bytes")
+              (is (same-tree? src dst) "round trip")
+              (is (empty? (:deleted out))))
+            (catch #?(:clj Throwable :cljs :default) e
+              (is false (str "export threw " #?(:clj (.getMessage e) :cljs (.-message e)))))
+            (finally (close-if-lmdb env kind st))))))))
+
 (def checks
   (merge
    (into {}
@@ -284,7 +314,8 @@
                       ["file-dir-swaps-and-stale-seq" dsync-file-dir-swaps-and-stale-seq]]
               kind [:file :lmdb]]
           [(str "dsync-" (clojure.core/name kind) "-" nm) (fn [env] (f env kind))]))
-   {"dsync-export-rejects-unsafe-names" dsync-export-rejects-unsafe-names}
+   {"dsync-export-rejects-unsafe-names" dsync-export-rejects-unsafe-names
+    "dsync-zero-filled-file-round-trip" dsync-zero-filled-file-round-trip}
    (into {}
          (for [kind [:file :lmdb]]
            [(str "dsync-" (clojure.core/name kind) "-published-tree-survives-root-write")

@@ -76,8 +76,13 @@ content store to close LMDB.
 
 Export reads each file blob with `dacite.value/as-bytes`, which copies
 each byte run's buffer directly, for blobs of many pages as well as one
-page.
+page. That includes blobs with repeated pages, such as zero-filled or
+padded files, which store those pages as a repeat of refs. If a blob
+shape is not handled, `as-bytes` falls back to reading one byte at a
+time, which is slow, but it still returns host bytes (a `byte[]` on the
+JVM, a `Uint8Array` on nbb).
 
-Importing a 1 MiB file takes about 7 s on nbb and about 2 s on the JVM.
-The slice 1 tests use a 64 KiB file, which spans many 4 KiB pages, to
+Importing a 1 MiB file takes about 3 s on nbb and about 2 s on the JVM
+(measured on the box: 3.2–3.3 s and 1.8–2.2 s).
+The slice 1 tests use 64 KiB files, which spans many 4 KiB pages, to
 stay under the per-check time cap.
