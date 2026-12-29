@@ -15,7 +15,9 @@
   (:require [dacite.host :as host]
             [dacite.store :as store]
             [dacite.store.check :refer [is throws-info?]]
-            [dacite.value :as v]))
+            [dacite.value :as v]
+            [dacite.value.collections :as coll]
+            [dacite.value.types :as types]))
 
 (defn- host-bytes
   "Host bytes for the ints `xs`."
@@ -153,6 +155,38 @@
       (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
         (is (true? (:dacite/missing (ex-data e))))))))
 
+(defn- pattern-bytes
+  "Host bytes of length `n`, with every byte value 0..255."
+  [n]
+  (host-bytes (mapv #(mod (* 7 %) 256) (range n))))
+
+(defn- root-type
+  "Type name of the finger-tree root of blob `b`."
+  [b]
+  (let [st (v/dacite-store b)
+        root (:root (types/entry-data (store/require-node st (v/hash b))))]
+    (types/entry-type (store/require-node st root))))
+
+(defn as-bytes-multi-page-blob
+  "`v/as-bytes` of empty, one-page and many-page blobs (64 KiB) returns
+   the bytes, through the page-buffer copy
+   (`coll/blob-host-bytes`), not the boxed leaf walk."
+  [_]
+  (let [st (store/mem-store)]
+    (doseq [[label n] [["empty" 0] ["single-page" 1000] ["multi-page" 65536]]]
+      (let [src (pattern-bytes n)
+            b (v/blob st src)
+            out (v/as-bytes b nil)]
+        (is (some? (coll/blob-host-bytes st (v/hash b))) (str label ": fast path"))
+        (is (= #?(:clj (class (byte-array 0)) :cljs js/Uint8Array)
+               #?(:clj (class out) :cljs (cljs.core/type out)))
+            (str label ": host byte buffer"))
+        (is (= (ubytes src) (ubytes out)) (str label ": bytes"))))
+    (let [b (v/blob st (pattern-bytes 65536))]
+      (is (= "ft/deep" (root-type b)) "64 KiB spans many pages")
+      (is (= "ft/digit" (root-type (v/blob st (pattern-bytes 1000))))
+          "1000 bytes is one page"))))
+
 (def checks
   {"native-field-access" native-field-access
    "string-char-limit" string-char-limit
@@ -162,4 +196,5 @@
    "slice-shares-leaves-and-bounds" slice-shares-leaves-and-bounds
    "slice-string-preserves-type-and-hash" slice-string-preserves-type-and-hash
    "slice-blob-preserves-type-and-hash" slice-blob-preserves-type-and-hash
-   "as-bytes-blob" as-bytes-blob})
+   "as-bytes-blob" as-bytes-blob
+   "as-bytes-multi-page-blob" as-bytes-multi-page-blob})

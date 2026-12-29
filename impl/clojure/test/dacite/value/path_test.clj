@@ -48,6 +48,9 @@
 (deftest as-bytes-blob
   (run-check "as-bytes-blob"))
 
+(deftest as-bytes-multi-page-blob
+  (run-check "as-bytes-multi-page-blob"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)
