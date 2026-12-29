@@ -185,7 +185,41 @@
     (let [b (v/blob st (pattern-bytes 65536))]
       (is (= "ft/deep" (root-type b)) "64 KiB spans many pages")
       (is (= "ft/digit" (root-type (v/blob st (pattern-bytes 1000))))
-          "1000 bytes is one page"))))
+          "1000 bytes is one page"))
+    ;; Zero-filled (or padded) data stores repeated pages as
+    ;; {:type "repeat" :body {:of "ref" ...}}, which must stay on the fast path.
+    (doseq [[label src] [["zero-filled" (host-bytes (repeat 65536 0))]
+                         ["0xFF-filled" (host-bytes (repeat 65536 255))]]]
+      (let [b (v/blob st src)
+            out (v/as-bytes b nil)]
+        (is (= "ft/deep" (root-type b)) (str label ": 64 KiB spans many pages"))
+        (is (some? (coll/blob-host-bytes st (v/hash b))) (str label ": fast path"))
+        (is (= #?(:clj (class (byte-array 0)) :cljs js/Uint8Array)
+               #?(:clj (class out) :cljs (cljs.core/type out)))
+            (str label ": host byte buffer"))
+        (is (= (ubytes src) (ubytes out)) (str label ": bytes"))))))
+
+(defn as-bytes-sliced-blob
+  "`v/as-bytes` of a blob made by `v/slice` returns the sliced bytes
+   through the page-buffer copy (`coll/blob-host-bytes`).
+
+   A separate check from `as-bytes-multi-page-blob`: `v/slice` is slow on
+   nbb (about 0.7 s for 600 bytes), and together the two would pass the
+   per-check time cap. 600 bytes is the smallest source tried whose slice
+   is an ft/deep tree (a single page would not exercise page refs)."
+  [_]
+  (let [st (store/mem-store)
+        src (pattern-bytes 600)
+        s (v/slice (v/blob st src) 3 597)
+        out (v/as-bytes s nil)]
+    (is (= "blob" (v/type s)))
+    (is (= "ft/deep" (root-type s)) "the slice spans pages")
+    (is (some? (coll/blob-host-bytes st (v/hash s))) "slice: fast path")
+    (is (= #?(:clj (class (byte-array 0)) :cljs js/Uint8Array)
+           #?(:clj (class out) :cljs (cljs.core/type out)))
+        "slice: host byte buffer")
+    (is (= (ubytes (host-bytes (map #(mod (* 7 %) 256) (range 3 597)))) (ubytes out))
+        "slice: bytes")))
 
 (def checks
   {"native-field-access" native-field-access
@@ -197,4 +231,5 @@
    "slice-string-preserves-type-and-hash" slice-string-preserves-type-and-hash
    "slice-blob-preserves-type-and-hash" slice-blob-preserves-type-and-hash
    "as-bytes-blob" as-bytes-blob
-   "as-bytes-multi-page-blob" as-bytes-multi-page-blob})
+   "as-bytes-multi-page-blob" as-bytes-multi-page-blob
+   "as-bytes-sliced-blob" as-bytes-sliced-blob})

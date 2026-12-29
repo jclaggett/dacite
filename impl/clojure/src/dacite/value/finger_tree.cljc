@@ -1022,7 +1022,8 @@
 
 (defn- export-u8-body
   "Copy u8 leaves of a page body into `dest`. Returns the next index, or
-   nil when an item is not u8 payload or a ref to more of the same."
+   nil when an item is not u8 payload or a ref (or run or repeat of refs)
+   to more of the same."
   [store body dest at limit]
   (loop [items (seq body) at at]
     (cond
@@ -1052,6 +1053,26 @@
 
               (= t "ref")
               (export-u8-node store b dest at limit)
+
+              (and (= t "repeat") (= "ref" (str (:of b))))
+              ;; Repeated pages (zero-filled or padded data): export the
+              ;; referenced node once, then copy those bytes n-1 more times.
+              (let [n (long (or (:n b) 0))]
+                (if (zero? n)
+                  at
+                  (let [after (export-u8-node store (:value b) dest at limit)]
+                    (if (nil? after)
+                      nil
+                      (let [one (- after at)
+                            start at]
+                        (if (or (zero? one) (>= after limit))
+                          after
+                          (loop [k 1 at after]
+                            (if (or (>= k n) (>= at limit))
+                              at
+                              (let [m (min one (- limit at))]
+                                (copy-u8-into dest start dest at m)
+                                (recur (inc k) (+ at m)))))))))))
 
               (and (= t "run") (= "ref" (str (:of b))))
               (loop [hs (seq (:values b)) at at]
