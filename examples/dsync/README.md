@@ -48,6 +48,47 @@ are left alone.
 
 `st` is a file or LMDB rooted store from `dacite.store`.
 
+## Usage: `dsync copy`
+
+Copies a directory to another directory on the same filesystem, through a
+local file store.
+
+    npm run dsync -- copy <src> <dst> [--store <path>]          # nbb, from the repo root
+    cd impl/clojure && clojure -M:dsync copy <src> <dst>        # JVM
+
+One run opens (or creates) the file store, imports `<src>`, publishes it
+as the signed root, exports the published root to `<dst>`, and prints one
+line of counts:
+
+    written 3, skipped 0, deleted 0
+
+A rerun rewrites only the files that changed since the last copy to the
+same `<dst>`, and deletes files that were removed from `<src>`:
+
+    written 1, skipped 2, deleted 0
+
+**Store.** `--store <path>`, or `~/.dacite/dsync-store` by default.
+
+**Owner key.** The signed root needs a key pair. On first use the CLI
+makes one and saves it as `<store>/dsync-owner-key.edn` (seed and public
+key, hex), readable by the owner only (mode 0600 on POSIX). Later runs
+reuse it.
+
+**Last export.** To diff a rerun, the CLI records the root it exported to
+each destination in `<store>/dsync-exports.edn`, keyed by the absolute
+`<dst>` path, and passes that value as `old` to `export-published!`. A
+destination with no record gets a full export. Each destination should be
+copied through one store: a record whose tree is not in the store counts
+as no record.
+
+`<dst>` must not be `<src>` or inside it, and `<src>` must not be inside
+`<dst>`. The store must not be `<src>` or inside it. Bad arguments print
+the usage and exit 1; `--help` prints it and exits 0.
+
+The CLI is `dacite.examples.dsync.cli`. `run` takes the argument vector
+and returns `{:exit :out :err}` without exiting, which is what the tests
+call.
+
 ## Tests
 
 From the repo root:

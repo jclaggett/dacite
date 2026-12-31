@@ -28,6 +28,8 @@
 
 (deftest dsync-zero-filled-file-round-trip (run-check "dsync-zero-filled-file-round-trip"))
 
+(deftest dsync-cli-copy (run-check "dsync-cli-copy"))
+
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

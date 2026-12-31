@@ -9,6 +9,7 @@
    `is` is `dacite.store.check`."
   (:require [dacite.crypto.ed25519 :as ed]
             [dacite.examples.dsync :as d]
+            [dacite.examples.dsync.cli :as cli]
             [clojure.string]
             [dacite.examples.dsync.fs :as fs]
             [dacite.roots.record :as rec]
@@ -306,6 +307,61 @@
               (is false (str "export threw " #?(:clj (.getMessage e) :cljs (.-message e)))))
             (finally (close-if-lmdb env kind st))))))))
 
+;; =============================================================================
+;; CLI: dsync copy
+;; =============================================================================
+
+(defn dsync-cli-copy
+  "`dsync copy` end to end, through the CLI entry function `cli/run`:
+   first copy, rerun after one file changes, rerun after one file is
+   removed, and bad arguments."
+  [env]
+  (let [base ((:tmp-dir env) "dacite-dsync-cli-")
+        src (fs/join base "src")
+        dst (fs/join base "dst")
+        mem (fs/join base "store")
+        copy (fn [] (cli/run ["copy" src dst "--store" mem]))]
+    (try
+      (fs/mkdirs! src)
+      ;; Small files only: the CLI runs four copies, and the 64 KiB file of
+      ;; `seed!` would push this check past the time cap on nbb.
+      (put! src "readme.txt" (text-bytes "hello\n"))
+      (put! src "empty" (bytes-of []))
+      (put! src "bin/data.bin" binary)
+      (put! src "notes/todo.txt" (text-bytes "todo\n"))
+      (fs/mkdirs! (fs/join src "emptydir"))
+      (let [r1 (copy)]
+        (is (= 0 (:exit r1)) (str "first copy exit " (pr-str r1)))
+        (is (= "written 4, skipped 0, deleted 0" (:out r1)) "first copy counts")
+        (is (same-tree? src dst) "first copy: dst matches src"))
+      (is (= :file (fs/kind (fs/join mem "dsync-owner-key.edn"))) "owner key kept in the store")
+      (let [r2 (copy)]
+        (is (= "written 0, skipped 5, deleted 0" (:out r2)) "unchanged rerun writes nothing"))
+      ;; change one file
+      (put! src "readme.txt" (text-bytes "hello again\n"))
+      (let [r3 (copy)]
+        (is (= 0 (:exit r3)) "rerun after change exit")
+        (is (= "written 1, skipped 4, deleted 0" (:out r3)) "rerun rewrites only the changed file")
+        (is (same-tree? src dst) "rerun after change: dst matches src"))
+      ;; remove one file
+      (fs/delete-file! (fs/join src "empty"))
+      (let [r4 (copy)]
+        (is (= "written 0, skipped 4, deleted 1" (:out r4)) "removed file is deleted in dst")
+        (is (nil? (fs/kind (fs/join dst "empty"))) "removed file is gone from dst")
+        (is (same-tree? src dst) "rerun after removal: dst matches src"))
+      ;; bad arguments
+      (doseq [args [[] ["copy"] ["copy" src] ["sync" src dst]
+                    ["copy" src dst "--store"] ["copy" src dst "--bogus"]
+                    ["copy" src dst "extra"] ["copy" (fs/join src "nope") dst "--store" mem]
+                    ["copy" src (fs/join src "inside") "--store" mem]]]
+        (let [r (cli/run args)]
+          (is (and (pos? (:exit r)) (string? (:err r)))
+              (str "bad args " (pr-str args) " -> " (pr-str r)))))
+      (let [r (cli/run ["--help"])]
+        (is (and (= 0 (:exit r)) (clojure.string/includes? (:out r) "Usage:")) "--help"))
+      (finally
+        ((:rm-rf env) base)))))
+
 (def checks
   (merge
    (into {}
@@ -315,7 +371,8 @@
               kind [:file :lmdb]]
           [(str "dsync-" (clojure.core/name kind) "-" nm) (fn [env] (f env kind))]))
    {"dsync-export-rejects-unsafe-names" dsync-export-rejects-unsafe-names
-    "dsync-zero-filled-file-round-trip" dsync-zero-filled-file-round-trip}
+    "dsync-zero-filled-file-round-trip" dsync-zero-filled-file-round-trip
+    "dsync-cli-copy" dsync-cli-copy}
    (into {}
          (for [kind [:file :lmdb]]
            [(str "dsync-" (clojure.core/name kind) "-published-tree-survives-root-write")

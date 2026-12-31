@@ -17,6 +17,10 @@
          :main-opts ["-m" "cognitect.test-runner" "--dir" "test" "--dir" "../../examples/dsync/test"]
          :exec-fn cognitect.test-runner.api/test}
 
+  ;; dsync command line: cd impl/clojure && clojure -M:dsync copy <src> <dst>
+  :dsync {:extra-deps {dacite/dsync {:local/root "../../examples/dsync"}}
+          :main-opts ["-m" "dacite.examples.dsync.cli"]}
+
   ;; Cards example: clojure -M:cards
   :cards {:jvm-opts ["--add-opens" "java.base/java.nio=ALL-UNNAMED"
                      "--add-opens" "java.base/sun.nio.ch=ALL-UNNAMED"]
