@@ -45,6 +45,9 @@ are left alone.
 - `(published-record st)`, `(published-root st)`, `(next-seq st)`.
 - `(export! dir new old)` returns `{:written [...] :deleted [...] :skipped [...]}`.
 - `(export-published! st dir old)` exports the published root, and adds `:root`.
+- `(export-mirror! st dir old)` or `(export-mirror! st dir old saved)` exports
+  the published root after checking `dir` against `old`, as `dsync copy`
+  does (see below). Adds `:conflicts` and `:conflict-paths`.
 
 `st` is a file or LMDB rooted store from `dacite.store`.
 
@@ -54,7 +57,7 @@ Copies a directory to another directory on the same filesystem, through a
 local file store.
 
     npm run dsync -- copy <src> <dst> [--store <path>]          # nbb, from the repo root
-    cd impl/clojure && clojure -M:dsync copy <src> <dst>        # JVM
+    cd impl/clojure && clojure -M:dsync copy <src> <dst> [--store <path>]  # JVM
 
 One run opens (or creates) the file store, imports `<src>`, publishes it
 as the signed root, exports the published root to `<dst>`, and prints one
@@ -76,14 +79,37 @@ reuse it.
 
 **Last export.** To diff a rerun, the CLI records the root it exported to
 each destination in `<store>/dsync-exports.edn`, keyed by the absolute
-`<dst>` path, and passes that value as `old` to `export-published!`. A
-destination with no record gets a full export. Each destination should be
-copied through one store: a record whose tree is not in the store counts
-as no record.
+`<dst>` path. A destination with no record gets a full export, and files
+already in that directory that `<src>` does not have are left alone. Each
+destination should be copied through one store: a record whose tree is not
+in the store counts as no record.
 
-`<dst>` must not be `<src>` or inside it, and `<src>` must not be inside
-`<dst>`. The store must not be `<src>` or inside it. Bad arguments print
-the usage and exit 1; `--help` prints it and exits 0.
+**Changes made by hand in dst.** Before a rerun, the CLI compares every
+file in `<dst>` with what the last run exported. If nothing changed, it
+exports normally. If `<dst>` changed, it imports the current `<dst>` and
+diffs against that:
+
+- A file or directory that is in `<src>` but was edited or deleted in
+  `<dst>` is restored from `<src>`.
+- Files, directories and symbolic links that were added by hand to
+  `<dst>` and are not in `<src>` are removed.
+- If `<src>` removes an entry, or changes it from a file to a directory or
+  the reverse, and the entry in `<dst>` differs from what dsync last wrote,
+  the whole entry in `<dst>` is kept. The CLI adds `conflicts N` to its
+  output and prints a warning naming each kept path to stderr. It still
+  exits 0. Later runs keep the entry and warn again until you move or
+  remove it, or until `<src>` has a compatible entry at that path.
+
+**Paths.** `<dst>` must not be `<src>` or inside it, and `<src>` must not be
+inside `<dst>`. The store must not be `<src>` or `<dst>`, or inside either
+of them. These checks follow symbolic links, including for paths that do
+not exist yet. Bad arguments print the usage and exit 1; `--help` prints
+it and exits 0.
+
+Symbolic links inside `<src>` are not copied. The counts include
+directories as well as files. `npm run dsync` resolves relative paths
+against the repo root; run nbb directly or use the JVM command to resolve
+them against the current directory.
 
 The CLI is `dacite.examples.dsync.cli`. `run` takes the argument vector
 and returns `{:exit :out :err}` without exiting, which is what the tests

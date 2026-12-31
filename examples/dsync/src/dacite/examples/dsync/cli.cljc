@@ -34,7 +34,7 @@
   (str "Usage: dsync copy <src> <dst> [--store <path>]\n"
        "\n"
        "Copies directory <src> to <dst> through a local Dacite file store.\n"
-       "A rerun rewrites only files that changed since the last copy to <dst>.\n"
+       "A rerun restores <dst> to match <src>, rewriting only files that differ.\n"
        "\n"
        "  --store <path>  file store directory (default ~/.dacite/dsync-store)\n"
        "  -h, --help      show this help"))
@@ -48,6 +48,73 @@
   [p]
   #?(:clj (.toString (.normalize (.toAbsolutePath (.toPath (File. ^String p)))))
      :cljs (.resolve node-path p)))
+
+(defn- try-realpath
+  "Real path of `p`, following symbolic links, or nil if it does not exist."
+  [p]
+  #?(:clj (try (str (.toRealPath (.toPath (File. ^String p))
+                                 (make-array java.nio.file.LinkOption 0)))
+               (catch java.nio.file.NoSuchFileException _ nil)
+               (catch java.nio.file.NotDirectoryException _ nil))
+     :cljs (try (.realpathSync node-fs p)
+                (catch :default e
+                  (if (or (= "ENOENT" (.-code e)) (= "ENOTDIR" (.-code e)))
+                    nil
+                    (throw e))))))
+
+(defn- absolute-path? [p]
+  #?(:clj (.isAbsolute (File. ^String p))
+     :cljs (.isAbsolute node-path p)))
+
+(defn- dangling-target
+  "Target of the symbolic link at `p`, or nil if `p` is not a link."
+  [p]
+  #?(:clj (let [np (.toPath (File. ^String p))]
+            (when (Files/isSymbolicLink np)
+              (str (Files/readSymbolicLink np))))
+     :cljs (let [s (try (.lstatSync node-fs p) (catch :default _ nil))]
+             (when (and s (.isSymbolicLink s))
+               (str (.readlinkSync node-fs p))))))
+
+(defn- parent-path [p]
+  #?(:clj (or (some-> ^File (.getParentFile (File. ^String p)) (.getPath)) p)
+     :cljs (.dirname node-path p)))
+
+(defn- canonical
+  "Path `p` with symbolic links resolved. Existing components are resolved
+   with realpath; components that do not exist yet are appended to the real
+   path of their nearest existing ancestor. Components are resolved in
+   order, so `..` after a link means the parent of the link's target, as
+   the filesystem does. A dangling link is resolved to its target."
+  ([p] (canonical p 0))
+  ([p depth]
+   (when (> depth 40)
+     (throw (ex-info (str "too many symbolic links resolving " p) {:path p})))
+   (let [abs #?(:clj (str (.toAbsolutePath (.toPath (File. ^String p))))
+                :cljs (if (.isAbsolute node-path p)
+                        p
+                        (str (.cwd js/process) "/" p)))
+         root #?(:clj (str (.getRoot (.toPath (File. ^String abs))))
+                 :cljs "/")
+         parts (str/split (subs abs (count root))
+                          #?(:clj (re-pattern (java.util.regex.Pattern/quote File/separator))
+                                           :cljs #"/+"))]
+     (reduce
+      (fn [cur part]
+        (cond
+          (or (= part "") (= part ".")) cur
+          (= part "..") (parent-path cur)
+          :else
+          (let [candidate (fs/join cur part)]
+            (or (try-realpath candidate)
+                (if-let [target (dangling-target candidate)]
+                  (canonical (if (absolute-path? target)
+                               target
+                               (str cur #?(:clj File/separator :cljs "/") target))
+                             (inc depth))
+                  candidate)))))
+      (or (try-realpath root) root)
+      parts))))
 
 (defn- home-dir []
   #?(:clj (System/getProperty "user.home")
@@ -81,6 +148,24 @@
      :cljs (.writeFileSync node-fs p s #js {:mode 384}))
   (restrict! p)
   nil)
+
+#?(:clj
+   (defn- create-private-file!
+     "Create the new file `p` with mode 0600 from the moment it exists
+      (POSIX), then write `s` to it. On other filesystems create it with
+      the default permissions."
+     [p s]
+     (let [np (.toPath (File. ^String p))]
+       (try
+         (Files/createFile np
+                           (into-array java.nio.file.attribute.FileAttribute
+                                       [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute
+                                         (java.nio.file.attribute.PosixFilePermissions/fromString "rw-------"))]))
+         (catch UnsupportedOperationException _
+           (Files/createFile np (make-array java.nio.file.attribute.FileAttribute 0))))
+       (spit p s)
+       (restrict! p)
+       nil)))
 
 (defn- hex [bs]
   (apply str (map #(let [n #?(:clj (bit-and 0xff %) :cljs %)]
@@ -117,11 +202,12 @@
     (if (= :file (fs/kind p))
       (let [m (edn/read-string (read-text p))]
         (when-not (valid-key? m)
-          (throw (ex-info (str "dsync: bad owner key file " p) {:path p})))
+          (throw (ex-info (str "bad owner key file " p) {:path p})))
         (restrict! p)
         {:seed (unhex (:seed m)) :public (unhex (:public m))})
       (let [kp (ed/generate-keypair)]
-        (write-text! p (pr-str {:seed (hex (:seed kp)) :public (hex (:public kp))}))
+        (#?(:clj create-private-file! :cljs write-text!)
+           p (pr-str {:seed (hex (:seed kp)) :public (hex (:public kp))}))
         kp))))
 
 (defn- read-exports [store-dir]
@@ -131,16 +217,36 @@
         (if (map? m) m {}))
       {})))
 
+(defn- stored-value [st h]
+  (when (and (string? h) (re-matches #"[0-9a-f]{64}" h))
+    (v/get-value (:content st) (store/hex->hash h))))
+
 (defn- last-export
   "The directory value the last run exported to absolute dst `dst-abs`,
-   or nil if none (or it is no longer in the store)."
+   or nil if none (or it is no longer in the store). A record is a root
+   hash, or {:root hash :conflicts [path ...]} when conflicts were kept."
   [st store-dir dst-abs]
-  (when-let [h (get (read-exports store-dir) dst-abs)]
-    (when (and (string? h) (re-matches #"[0-9a-f]{64}" h))
-      (v/get-value (:content st) (store/hex->hash h)))))
+  (let [m (get (read-exports store-dir) dst-abs)]
+    (stored-value st (if (map? m) (:root m) m))))
 
-(defn- remember-export! [store-dir dst-abs root]
-  (let [m (assoc (read-exports store-dir) dst-abs (store/hash->hex (v/hash root)))]
+(defn- last-conflicts
+  "Paths of conflicts kept by the last run for `dst-abs`."
+  [store-dir dst-abs]
+  (let [m (get (read-exports store-dir) dst-abs)]
+    (if (map? m)
+      (set (filter (fn [path]
+                     (and (vector? path) (seq path) (every? string? path)))
+                   (:conflicts m)))
+      #{})))
+
+(defn- remember-export!
+  [store-dir dst-abs root conflicts]
+  (let [h (store/hash->hex (v/hash root))
+        record (if (seq conflicts)
+                 {:root h
+                  :conflicts (vec (sort-by (fn [p] (str/join "/" p)) conflicts))}
+                 h)
+        m (assoc (read-exports store-dir) dst-abs record)]
     (write-text! (exports-file store-dir) (pr-str m))))
 
 ;; =============================================================================
@@ -193,31 +299,80 @@
       (= :file (fs/kind dst))
       {:exit 1 :err (str "dsync: dst is a file: " dst)}
 
-      (within? dst-abs src-abs)
-      {:exit 1 :err "dsync: dst must not be src or inside src"}
-
-      (within? src-abs dst-abs)
-      {:exit 1 :err "dsync: src must not be inside dst"}
-
-      (within? store-dir src-abs)
-      {:exit 1 :err "dsync: the store must not be src or inside src"}
-
       :else
-      ;; Open the store before writing any .edn state file beside it: a
-      ;; directory holding .edn files but no FORMAT tag is refused as an
-      ;; untagged store.
-      (let [st (store/file store-dir)
-              kp (owner-keypair store-dir)
-              r (d/publish! st src kp)]
-          (if-not (:ok r)
-            {:exit 1 :err (str "dsync: publish failed: " (name (:reason r)))}
-            (let [old (last-export st store-dir dst-abs)
-                  out (d/export-published! st dst old)]
-              (remember-export! store-dir dst-abs (:root out))
-              {:exit 0
-               :out (str "written " (count (:written out))
-                         ", skipped " (count (:skipped out))
-                         ", deleted " (count (:deleted out)))}))))))
+      ;; Compare real paths. Also refuse overlaps of the lexical paths, and
+      ;; check both the given and the normalized form, so that `link/..`
+      ;; cannot hide an overlap whichever form the host uses.
+      (let [srcs (distinct [(canonical src) (canonical src-abs)])
+            dsts (distinct [(canonical dst) (canonical dst-abs)])
+            stores (distinct [(canonical (or store (default-store))) (canonical store-dir)])
+            overlap? (fn [as bs]
+                       (some (fn [[a b]] (within? a b))
+                             (for [a as b bs] [a b])))]
+        (cond
+          (or (within? dst-abs src-abs) (overlap? dsts srcs))
+          {:exit 1 :err "dsync: dst must not be src or inside src"}
+
+          (or (within? src-abs dst-abs) (overlap? srcs dsts))
+          {:exit 1 :err "dsync: src must not be inside dst"}
+
+          (or (within? store-dir src-abs) (overlap? stores srcs))
+          {:exit 1 :err "dsync: the store must not be src or inside src"}
+
+          (or (within? store-dir dst-abs) (overlap? stores dsts))
+          {:exit 1 :err "dsync: the store must not be dst or inside dst"}
+
+          :else
+          ;; Open the store before writing any .edn state file beside it: a
+          ;; directory holding .edn files but no FORMAT tag is refused as an
+          ;; untagged store.
+          (let [st (store/file store-dir)
+                kp (owner-keypair store-dir)
+                r (d/publish! st src kp)]
+            (if-not (:ok r)
+              {:exit 1 :err (str "dsync: publish failed: " (name (:reason r)))}
+              (let [old (last-export st store-dir dst-abs)
+                    out (d/export-mirror! st dst old
+                                          (if old (last-conflicts store-dir dst-abs) #{}))
+                    conflicts (:conflicts out)]
+                (remember-export! store-dir dst-abs (:root out) (:conflict-paths out))
+                (cond-> {:exit 0
+                         :out (str "written " (count (:written out))
+                                   ", skipped " (count (:skipped out))
+                                   ", deleted " (count (:deleted out)))}
+                  (seq conflicts)
+                  (assoc :out (str "written " (count (:written out))
+                                   ", skipped " (count (:skipped out))
+                                   ", deleted " (count (:deleted out))
+                                   ", conflicts " (count conflicts))
+                         :err (str/join
+                               "\n"
+                               (map (fn [p]
+                                      (str "dsync: warning: kept " (fs/join dst p)
+                                           ": it changed in dst since the last copy and would have been removed or replaced"))
+                                    conflicts))))))))))))
+
+(defn- error-message
+  "Message for an exception. On the JVM a filesystem exception often names
+   only the file, so add the kind of error."
+  [e]
+  (let [msg (or (ex-message e) (str e))
+        msg #?(:clj
+               (if (and (instance? java.nio.file.FileSystemException e)
+                        (nil? (.getReason ^java.nio.file.FileSystemException e)))
+                 (str msg ": "
+                      (cond
+                        (instance? java.nio.file.AccessDeniedException e) "permission denied"
+                        (instance? java.nio.file.NoSuchFileException e) "no such file or directory"
+                        (instance? java.nio.file.FileAlreadyExistsException e) "file already exists"
+                        (instance? java.nio.file.NotDirectoryException e) "not a directory"
+                        :else (.getSimpleName (class e))))
+                 msg)
+               :cljs msg)]
+    (loop [m msg]
+      (if (str/starts-with? m "dsync: ")
+        (recur (subs m (count "dsync: ")))
+        m))))
 
 (defn run
   "Run dsync with command-line `args`. Returns {:exit code :out string
@@ -245,7 +400,7 @@
           (try
             (copy! p)
             (catch #?(:clj Exception :cljs :default) e
-              {:exit 1 :err (str "dsync: " (or (ex-message e) (str e)))})))))))
+              {:exit 1 :err (str "dsync: " (error-message e))})))))))
 
 (defn -main
   "Entry point for nbb (`nbb -m dacite.examples.dsync.cli`) and the JVM
