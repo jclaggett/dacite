@@ -45,6 +45,7 @@ are left alone.
 - `(published-record st)`, `(published-root st)`, `(next-seq st)`.
 - `(export! dir new old)` returns `{:written [...] :deleted [...] :skipped [...]}`.
 - `(export-published! st dir old)` exports the published root, and adds `:root`.
+- `(export-force! st dir)` exports the published root and makes `dir` match it exactly.
 - `(export-mirror! st dir old)` or `(export-mirror! st dir old saved)` exports
   the published root after checking `dir` against `old`, as `dsync copy`
   does (see below). Adds `:conflicts` and `:conflict-paths`.
@@ -56,8 +57,8 @@ are left alone.
 Copies a directory to another directory on the same filesystem, through a
 local file store.
 
-    npm run dsync -- copy <src> <dst> [--store <path>]          # nbb, from the repo root
-    cd impl/clojure && clojure -M:dsync copy <src> <dst> [--store <path>]  # JVM
+    npm run dsync -- copy <src> <dst> [--store <path>] [--force]          # nbb, from the repo root
+    cd impl/clojure && clojure -M:dsync copy <src> <dst> [--store <path>] [--force]  # JVM
 
 One run opens (or creates) the file store, imports `<src>`, publishes it
 as the signed root, exports the published root to `<dst>`, and prints one
@@ -79,10 +80,21 @@ reuse it.
 
 **Last export.** To diff a rerun, the CLI records the root it exported to
 each destination in `<store>/dsync-exports.edn`, keyed by the absolute
-`<dst>` path. A destination with no record gets a full export, and files
-already in that directory that `<src>` does not have are left alone. Each
-destination should be copied through one store: a record whose tree is not
-in the store counts as no record.
+`<dst>` path. The CLI looks for a record under the absolute or canonical
+path. A record whose tree is not in the store counts as no record.
+
+**Destination with no record.** A destination that does not exist or is an
+empty directory gets a full copy. If the destination is not empty and this
+store has no record of copying to it, the CLI exits 1 without changing it.
+This includes a first copy into an existing directory, switching to another
+store, and copying to a renamed destination. A destination that is itself a
+symbolic link and has no record is also refused. Use `--force` to proceed:
+
+    npm run dsync -- copy <src> <dst> --store <path> --force
+
+`--force` makes `<dst>` match `<src>` exactly, overwriting files that differ
+and removing everything `<src>` does not have, including any kept conflicts.
+The overlap checks still apply. Later runs use the new record.
 
 **Changes made by hand in dst.** Before a rerun, the CLI compares every
 file in `<dst>` with what the last run exported. If nothing changed, it
@@ -98,7 +110,9 @@ diffs against that:
   the whole entry in `<dst>` is kept. The CLI adds `conflicts N` to its
   output and prints a warning naming each kept path to stderr. It still
   exits 0. Later runs keep the entry and warn again until you move or
-  remove it, or until `<src>` has a compatible entry at that path.
+  remove it, change it to match `<src>`, or run with `--force`. This also
+  applies when `<src>` recreates a file or directory at the same path:
+  the kept entry is not overwritten.
 
 **Paths.** `<dst>` must not be `<src>` or inside it, and `<src>` must not be
 inside `<dst>`. The store must not be `<src>` or `<dst>`, or inside either

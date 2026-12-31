@@ -33,8 +33,8 @@
                  (.isRegularFile a) :file
                  :else :other))))
      :cljs
-     (when (.existsSync fs p)
-       (let [s (.lstatSync fs p)]
+     (let [s (try (.lstatSync fs p) (catch :default _ nil))]
+       (when s
          (cond (.isDirectory s) :dir
                (.isFile s) :file
                :else :other)))))
@@ -98,7 +98,7 @@
   "Delete file `p` if it exists."
   [p]
   #?(:clj (Files/deleteIfExists (.toPath (File. ^String p)))
-     :cljs (when (.existsSync fs p) (.unlinkSync fs p)))
+     :cljs (when (kind p) (.unlinkSync fs p)))
   nil)
 
 (defn delete-tree!
@@ -106,7 +106,7 @@
   [p]
   #?(:clj
      (let [f (File. ^String p)]
-       (when (.exists f)
+       (when (Files/exists (.toPath f) (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
          (when (and (.isDirectory f) (not (Files/isSymbolicLink (.toPath f))))
            (doseq [^File c (.listFiles f)] (delete-tree! (.getPath c))))
          (.delete f)))

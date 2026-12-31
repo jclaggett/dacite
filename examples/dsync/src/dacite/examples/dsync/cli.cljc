@@ -31,12 +31,14 @@
 #?(:cljs (def ^:private node-os (js/require "os")))
 
 (def usage
-  (str "Usage: dsync copy <src> <dst> [--store <path>]\n"
+  (str "Usage: dsync copy <src> <dst> [--store <path>] [--force]\n"
        "\n"
        "Copies directory <src> to <dst> through a local Dacite file store.\n"
        "A rerun restores <dst> to match <src>, rewriting only files that differ.\n"
        "\n"
        "  --store <path>  file store directory (default ~/.dacite/dsync-store)\n"
+       "  --force         make <dst> match <src> exactly, overwriting and removing\n"
+       "                  whatever is in <dst>, including kept conflicts\n"
        "  -h, --help      show this help"))
 
 ;; =============================================================================
@@ -254,32 +256,35 @@
 ;; =============================================================================
 
 (defn- parse-copy
-  "Parse the args after `copy`. Returns {:src :dst :store} or {:error msg}."
+  "Parse the args after `copy`. Returns {:src :dst :store :force} or {:error msg}."
   [args]
-  (loop [args (seq args) pos [] store nil]
+  (loop [args (seq args) pos [] store nil force false]
     (if-let [a (first args)]
       (cond
         (= "--store" a)
         (if-let [p (second args)]
           (if store
             {:error "--store given twice"}
-            (recur (nnext args) pos p))
+            (recur (nnext args) pos p force))
           {:error "--store needs a path"})
 
         (str/starts-with? a "--store=")
         (let [p (subs a 8)]
           (cond store {:error "--store given twice"}
                 (= "" p) {:error "--store needs a path"}
-                :else (recur (next args) pos p)))
+                :else (recur (next args) pos p force)))
+
+        (= "--force" a)
+        (recur (next args) pos store true)
 
         (str/starts-with? a "-")
         {:error (str "unknown option " a)}
 
-        :else (recur (next args) (conj pos a) store))
+        :else (recur (next args) (conj pos a) store force))
       (cond
         (< (count pos) 2) {:error "copy needs <src> and <dst>"}
         (> (count pos) 2) {:error (str "unexpected argument " (nth pos 2))}
-        :else {:src (nth pos 0) :dst (nth pos 1) :store store}))))
+        :else {:src (nth pos 0) :dst (nth pos 1) :store store :force force}))))
 
 (defn- within?
   "True if absolute path `p` is `dir` or inside it."
@@ -287,8 +292,46 @@
   (or (= p dir)
       (str/starts-with? p (if (str/ends-with? dir "/") dir (str dir "/")))))
 
+(defn- export-copy!
+  "Open the store, check that this store knows the destination, publish src
+   and export it."
+  [src dst store-dir dst-abs record-keys occupied? force refusal]
+  ;; Open the store before writing any .edn state file beside it: a
+  ;; directory holding .edn files but no FORMAT tag is refused as an
+  ;; untagged store.
+  (let [st (store/file store-dir)
+        record-key (some (fn [k] (when (last-export st store-dir k) k)) record-keys)
+        previous (when record-key (last-export st store-dir record-key))
+        saved (if record-key (last-conflicts store-dir record-key) #{})]
+    (if (and occupied? (not force) (nil? previous))
+      refusal
+      (let [kp (owner-keypair store-dir)
+            r (d/publish! st src kp)]
+        (if-not (:ok r)
+          {:exit 1 :err (str "dsync: publish failed: " (name (:reason r)))}
+          (let [out (if force
+                      (d/export-force! st dst)
+                      (d/export-mirror! st dst previous saved))
+                conflicts (:conflicts out)]
+            (remember-export! store-dir dst-abs (:root out) (:conflict-paths out))
+            (cond-> {:exit 0
+                     :out (str "written " (count (:written out))
+                               ", skipped " (count (:skipped out))
+                               ", deleted " (count (:deleted out)))}
+              (seq conflicts)
+              (assoc :out (str "written " (count (:written out))
+                               ", skipped " (count (:skipped out))
+                               ", deleted " (count (:deleted out))
+                               ", conflicts " (count conflicts))
+                     :err (str/join
+                           "\n"
+                           (map (fn [p]
+                                  (str "dsync: warning: kept " (fs/join dst p)
+                                       ": it changed in dst since the last copy and would have been removed or replaced"))
+                                conflicts))))))))))
+
 (defn- copy!
-  [{:keys [src dst store]}]
+  [{:keys [src dst store force]}]
   (let [store-dir (absolute (or store (default-store)))
         src-abs (absolute src)
         dst-abs (absolute dst)]
@@ -323,34 +366,34 @@
           {:exit 1 :err "dsync: the store must not be dst or inside dst"}
 
           :else
-          ;; Open the store before writing any .edn state file beside it: a
-          ;; directory holding .edn files but no FORMAT tag is refused as an
-          ;; untagged store.
-          (let [st (store/file store-dir)
-                kp (owner-keypair store-dir)
-                r (d/publish! st src kp)]
-            (if-not (:ok r)
-              {:exit 1 :err (str "dsync: publish failed: " (name (:reason r)))}
-              (let [old (last-export st store-dir dst-abs)
-                    out (d/export-mirror! st dst old
-                                          (if old (last-conflicts store-dir dst-abs) #{}))
-                    conflicts (:conflicts out)]
-                (remember-export! store-dir dst-abs (:root out) (:conflict-paths out))
-                (cond-> {:exit 0
-                         :out (str "written " (count (:written out))
-                                   ", skipped " (count (:skipped out))
-                                   ", deleted " (count (:deleted out)))}
-                  (seq conflicts)
-                  (assoc :out (str "written " (count (:written out))
-                                   ", skipped " (count (:skipped out))
-                                   ", deleted " (count (:deleted out))
-                                   ", conflicts " (count conflicts))
-                         :err (str/join
-                               "\n"
-                               (map (fn [p]
-                                      (str "dsync: warning: kept " (fs/join dst p)
-                                           ": it changed in dst since the last copy and would have been removed or replaced"))
-                                    conflicts))))))))))))
+          (let [dst-real (canonical dst)
+                records (read-exports store-dir)
+                ;; A dst that is itself a link is a different entry from
+                ;; the directory it points to; do not borrow that record.
+                record-keys (if (= :other (fs/kind dst))
+                              [dst-abs]
+                              (distinct
+                               (concat
+                                [dst-abs dst-real]
+                                (for [k (keys records)
+                                      :when (and (string? k)
+                                                 (try (= dst-real (canonical k))
+                                                      (catch #?(:clj Exception :cljs :default) _ false)))]
+                                  k))))
+                occupied? (case (fs/kind dst)
+                            :dir (boolean (seq (fs/list-dir dst)))
+                            :other true
+                            false)
+                refusal {:exit 1
+                         :err (str "dsync: dst " dst
+                                   (if (= :other (fs/kind dst))
+                                     " is a symbolic link or special file"
+                                     " is not empty")
+                                   " and this store has no record of copying to it; "
+                                   "use --force to make it match src exactly, replacing or removing its contents")}]
+            (if (and occupied? (not force) (not-any? #(contains? records %) record-keys))
+              refusal
+              (export-copy! src dst store-dir dst-abs record-keys occupied? force refusal))))))))
 
 (defn- error-message
   "Message for an exception. On the JVM a filesystem exception often names
@@ -370,9 +413,15 @@
                  msg)
                :cljs msg)]
     (loop [m msg]
-      (if (str/starts-with? m "dsync: ")
-        (recur (subs m (count "dsync: ")))
-        m))))
+      (cond
+         (str/starts-with? m "dsync: ")
+         (recur (subs m (count "dsync: ")))
+
+         (or (str/starts-with? m "dsync export: ")
+             (str/starts-with? m "dsync import: "))
+         (subs m (count "dsync "))
+
+         :else m))))
 
 (defn run
   "Run dsync with command-line `args`. Returns {:exit code :out string

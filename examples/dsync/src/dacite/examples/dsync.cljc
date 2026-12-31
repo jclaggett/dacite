@@ -268,6 +268,13 @@
             o (if (contains? saved cp) :saved-conflict (get old-es nm))]
         (when k
           (cond
+            ;; A conflict kept by an earlier run stays a conflict, even if
+            ;; src now has an entry at the same path, unless dst already
+            ;; matches what src has.
+            (contains? saved cp)
+            (when-not (and has-new? (disk-matches? c n))
+              (swap! out assoc cp true))
+
             (not has-new?)
             (when (and o (not (disk-matches? c o)))
               (swap! out assoc cp o))
@@ -318,6 +325,40 @@
                     false)))
               (fs/list-dir p)))))
 
+(defn- mirror-actual!
+  "Diff the published root against a fresh import of `dir`, keeping the
+   conflicts against `old` and `saved` unless `force?`."
+  [st dir old saved force?]
+  (let [new (published-root st)]
+    (when (nil? new)
+      (throw (ex-info "dsync export: no root published" {})))
+    (validate-names! new)
+    (validate-names! old)
+    (doseq [path saved]
+      (doseq [nm path]
+        (when (bad-name? nm)
+          (throw (ex-info (str "dsync export: invalid entry name " (pr-str nm))
+                          {:name nm})))))
+    (let [existing-dir? (= :dir (fs/kind dir))
+          out (atom {})
+          _ (when (and existing-dir? (not force?))
+              (find-conflicts! out dir [] new old saved))
+          paths (set (keys @out))
+          actual (when existing-dir? (import-dir st dir))
+          special? (and existing-dir? (contains-special? dir))
+          ;; Validate before any write, including cleanup below.
+          _ (validate-names! actual)
+          report (binding [*conflicts* paths]
+                   (export! dir new actual))
+          removed (atom {:deleted []})]
+      (when special?
+        (remove-extra-specials! removed dir [] new paths))
+      (assoc report
+             :deleted (vec (sort (concat (:deleted report) (:deleted @removed))))
+             :root new
+             :conflicts (vec (sort (map rel paths)))
+             :conflict-paths paths))))
+
 (defn export-mirror!
   "Export the root published in `st` into `dir`, as a one-way mirror.
    `old` is the value the last run exported there, or nil for a first copy.
@@ -337,32 +378,12 @@
    (if (or (nil? old)
            (and (empty? saved) (disk-matches? dir old)))
      (assoc (export-published! st dir old) :conflicts [] :conflict-paths #{})
-     (let [new (published-root st)]
-       (when (nil? new)
-         (throw (ex-info "dsync export: no root published" {})))
-       (validate-names! new)
-       (validate-names! old)
-       (doseq [path saved]
-         (doseq [nm path]
-           (when (bad-name? nm)
-             (throw (ex-info (str "dsync export: invalid entry name " (pr-str nm))
-                             {:name nm})))))
-       (let [existing-dir? (= :dir (fs/kind dir))
-             out (atom {})
-             _ (when existing-dir? (find-conflicts! out dir [] new old saved))
-             conflicts @out
-             paths (set (keys conflicts))
-             actual (when existing-dir? (import-dir st dir))
-             special? (and existing-dir? (contains-special? dir))
-             ;; Validate before any write, including cleanup below.
-             _ (validate-names! actual)
-             report (binding [*conflicts* paths]
-                      (export! dir new actual))
-             removed (atom {:deleted []})]
-         (when special?
-           (remove-extra-specials! removed dir [] new paths))
-         (assoc report
-                :deleted (vec (sort (concat (:deleted report) (:deleted @removed))))
-                :root new
-                :conflicts (vec (sort (map rel paths)))
-                :conflict-paths paths))))))
+     (mirror-actual! st dir old saved false))))
+
+(defn export-force!
+  "Export the root published in `st` into `dir`, making `dir` match it
+   exactly: overwrite entries that differ and remove everything the root
+   does not have, keeping no conflicts. Returns the same report as
+   `export-mirror!`."
+  [st dir]
+  (mirror-actual! st dir nil #{} true))
