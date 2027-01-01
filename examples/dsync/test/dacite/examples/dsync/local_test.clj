@@ -28,6 +28,14 @@
 
 (deftest dsync-zero-filled-file-round-trip (run-check "dsync-zero-filled-file-round-trip"))
 
+(deftest dsync-cli-copy (run-check "dsync-cli-copy"))
+(deftest dsync-cli-copy-repairs-dst-drift (run-check "dsync-cli-copy-repairs-dst-drift"))
+(deftest dsync-cli-copy-keeps-replaced-file (run-check "dsync-cli-copy-keeps-replaced-file"))
+(deftest dsync-cli-copy-refuses-overlapping-paths (run-check "dsync-cli-copy-refuses-overlapping-paths"))
+
+(deftest dsync-cli-copy-refuses-unrecorded-dst (run-check "dsync-cli-copy-refuses-unrecorded-dst"))
+(deftest dsync-cli-copy-recreated-path-keeps-conflict (run-check "dsync-cli-copy-recreated-path-keeps-conflict"))
+(deftest dsync-cli-copy-removes-dangling-symlinks (run-check "dsync-cli-copy-removes-dangling-symlinks"))
 (deftest every-check-has-a-deftest
   (is (= (set (keys checks/checks))
          (disj (set (map #(-> % meta :name str)

@@ -9,6 +9,7 @@
    `is` is `dacite.store.check`."
   (:require [dacite.crypto.ed25519 :as ed]
             [dacite.examples.dsync :as d]
+            [dacite.examples.dsync.cli :as cli]
             [clojure.string]
             [dacite.examples.dsync.fs :as fs]
             [dacite.roots.record :as rec]
@@ -306,6 +307,321 @@
               (is false (str "export threw " #?(:clj (.getMessage e) :cljs (.-message e)))))
             (finally (close-if-lmdb env kind st))))))))
 
+;; =============================================================================
+;; CLI: dsync copy
+;; =============================================================================
+
+(defn dsync-cli-copy
+  "`dsync copy` end to end, through the CLI entry function `cli/run`:
+   first copy, rerun after one file changes, rerun after one file is
+   removed, and bad arguments."
+  [env]
+  (let [base ((:tmp-dir env) "dacite-dsync-cli-")
+        src (fs/join base "src")
+        dst (fs/join base "dst")
+        mem (fs/join base "store")
+        copy (fn [] (cli/run ["copy" src dst "--store" mem]))]
+    (try
+      (fs/mkdirs! src)
+      ;; Small files only: the CLI runs four copies, and the 64 KiB file of
+      ;; `seed!` would push this check past the time cap on nbb.
+      (put! src "readme.txt" (text-bytes "hello\n"))
+      (put! src "empty" (bytes-of []))
+      (put! src "bin/data.bin" binary)
+      (put! src "notes/todo.txt" (text-bytes "todo\n"))
+      (fs/mkdirs! (fs/join src "emptydir"))
+      (let [r1 (copy)]
+        (is (= 0 (:exit r1)) (str "first copy exit " (pr-str r1)))
+        (is (= "written 4, skipped 0, deleted 0" (:out r1)) "first copy counts")
+        (is (same-tree? src dst) "first copy: dst matches src"))
+      (is (= :file (fs/kind (fs/join mem "dsync-owner-key.edn"))) "owner key kept in the store")
+      (let [r2 (copy)]
+        (is (= "written 0, skipped 5, deleted 0" (:out r2)) "unchanged rerun writes nothing"))
+      ;; change one file
+      (put! src "readme.txt" (text-bytes "hello again\n"))
+      (let [r3 (copy)]
+        (is (= 0 (:exit r3)) "rerun after change exit")
+        (is (= "written 1, skipped 4, deleted 0" (:out r3)) "rerun rewrites only the changed file")
+        (is (same-tree? src dst) "rerun after change: dst matches src"))
+      ;; remove one file
+      (fs/delete-file! (fs/join src "empty"))
+      (let [r4 (copy)]
+        (is (= "written 0, skipped 4, deleted 1" (:out r4)) "removed file is deleted in dst")
+        (is (nil? (fs/kind (fs/join dst "empty"))) "removed file is gone from dst")
+        (is (same-tree? src dst) "rerun after removal: dst matches src"))
+      ;; bad arguments
+      (doseq [args [[] ["copy"] ["copy" src] ["sync" src dst]
+                    ["copy" src dst "--store"] ["copy" src dst "--bogus"]
+                    ["copy" src dst "extra"] ["copy" (fs/join src "nope") dst "--store" mem]
+                    ["copy" src (fs/join src "inside") "--store" mem]]]
+        (let [r (cli/run args)]
+          (is (and (pos? (:exit r)) (string? (:err r)))
+              (str "bad args " (pr-str args) " -> " (pr-str r)))))
+      (let [r (cli/run ["--help"])]
+        (is (and (= 0 (:exit r)) (clojure.string/includes? (:out r) "Usage:")) "--help"))
+      (finally
+        ((:rm-rf env) base)))))
+
+(defn- symlink! [target link]
+  #?(:clj (java.nio.file.Files/createSymbolicLink
+           (.toPath (java.io.File. ^String link))
+           (.toPath (java.io.File. ^String target))
+           (make-array java.nio.file.attribute.FileAttribute 0))
+     :cljs (.symlinkSync (js/require "fs") target link)))
+
+(defn dsync-cli-copy-repairs-dst-drift
+  "A rerun repairs files edited, deleted and added by hand in dst."
+  [env]
+  (with-memory env :file
+    (fn [_kind src dst _open]
+      (let [mem (str src "-store")
+            copy (fn [] (cli/run ["copy" src dst "--store" mem]))]
+        (put! src "edit.txt" (text-bytes "hello"))
+        (put! src "gone.txt" (text-bytes "restore me"))
+        (put! src "dir/keep.txt" (text-bytes "keep"))
+        (put! src "dir/gone-dir/x" (text-bytes "x"))
+        (is (= 0 (:exit (copy))) "first copy")
+        (let [past 1000000000000]
+          (set-mtime! dst "dir/keep.txt" past)
+          ;; same length, so the check must compare content, not only size
+          (put! dst "edit.txt" (text-bytes "jello"))
+          (fs/delete-file! (fs/join dst "gone.txt"))
+          (fs/delete-tree! (reduce fs/join dst ["dir" "gone-dir"]))
+          (put! dst "extra.txt" (text-bytes "extra"))
+          (put! dst "dir/extra/y" (text-bytes "y"))
+          (fs/mkdirs! (fs/join dst "extra-empty"))
+          (symlink! (fs/join src "edit.txt") (fs/join dst "extra-link"))
+          (let [r (copy)]
+            (is (= 0 (:exit r)) (pr-str r))
+            (is (same-tree? src dst) (str "dst repaired: " (pr-str (listing dst)) " " (pr-str r)))
+            (is (= past (mtime dst "dir/keep.txt")) "untouched file was not rewritten"))
+          (let [r (copy)]
+            (is (= {:exit 0 :out "written 0, skipped 3, deleted 0"} r)
+                "next unchanged rerun writes nothing")))))))
+
+(defn dsync-cli-copy-keeps-replaced-file
+  "If src removes a file that was replaced by hand in dst, the replacement
+   is kept and reported, on this run and on later runs."
+  [env]
+  (with-memory env :file
+    (fn [_kind src dst _open]
+      (let [mem (str src "-store")
+            copy (fn [] (cli/run ["copy" src dst "--store" mem]))
+            x (reduce fs/join dst ["dir" "x"])]
+        (put! src "dir/x" (text-bytes "original"))
+        (put! src "dir/plain" (text-bytes "plain"))
+        (put! src "swap/a" (text-bytes "a"))
+        (put! src "keep" (text-bytes "keep"))
+        (is (= 0 (:exit (copy))) "first copy")
+        (put! dst "dir/x" (text-bytes "mine"))
+        (put! dst "swap/a" (text-bytes "also mine"))
+        (fs/delete-file! (reduce fs/join src ["dir" "x"]))
+        (fs/delete-file! (reduce fs/join src ["dir" "plain"]))
+        (fs/delete-tree! (fs/join src "swap"))
+        (put! src "swap" (text-bytes "now a file"))
+        (dotimes [i 2]
+          (let [r (copy)]
+            (is (= 0 (:exit r)) (pr-str r))
+            (is (= (byte-vec (text-bytes "mine")) (slurp-vec dst "dir/x"))
+                (str "replacement kept, run " i))
+            (is (= (byte-vec (text-bytes "also mine")) (slurp-vec dst "swap/a"))
+                (str "changed directory kept when src became a file, run " i))
+            (is (nil? (fs/kind (reduce fs/join dst ["dir" "plain"])))
+                "unchanged file removed from src is deleted")
+            (is (clojure.string/includes? (str (:out r)) "conflicts 2") (pr-str r))
+            (is (clojure.string/includes? (str (:err r)) "warning: kept") (pr-str r))))
+        ;; resolving the conflicts by hand lets the next run finish the mirror
+        (fs/delete-file! x)
+        (fs/delete-tree! (fs/join dst "swap"))
+        (let [r (copy)]
+          (is (= 0 (:exit r)) (pr-str r))
+          (is (nil? (:err r)) (pr-str r))
+          (is (same-tree? src dst) "dst matches src after conflicts are resolved"))))))
+
+(defn dsync-cli-copy-refuses-overlapping-paths
+  "Overlap checks follow symbolic links, and the store must not be in dst."
+  [env]
+  (with-memory env :file
+    (fn [_kind src dst _open]
+      (let [base (clojure.string/replace src #"/src$" "")
+            mem (fs/join base "store")
+            alias (fs/join base "alias")
+            parent-alias (fs/join base "parent-alias")
+            dangling (fs/join base "dangling")]
+        (put! src "sub/a.txt" (text-bytes "a"))
+        (fs/mkdirs! dst)
+        (symlink! src alias)
+        (symlink! base parent-alias)
+        (symlink! (fs/join src "not-yet") dangling)
+        (doseq [[args expected]
+                [[["copy" src (str alias "/sub/out") "--store" mem]
+                  "dst must not be src or inside src"]
+                 [["copy" src (str alias "/new/deeper/out") "--store" mem]
+                  "dst must not be src or inside src"]
+                 [["copy" src alias "--store" mem]
+                  "dst must not be src or inside src"]
+                 [["copy" (fs/join src "sub") (str parent-alias "/src") "--store" mem]
+                  "src must not be inside dst"]
+                 [["copy" src dst "--store" (str alias "/store")]
+                  "the store must not be src or inside src"]
+                 [["copy" src dst "--store" dangling]
+                  "the store must not be src or inside src"]
+                 [["copy" src (str alias "/sub/../out") "--store" mem]
+                  "dst must not be src or inside src"]
+                 [["copy" src dst "--store" (fs/join dst "store")]
+                  "the store must not be dst or inside dst"]
+                 [["copy" src dst "--store" dst]
+                  "the store must not be dst or inside dst"]
+                 [["copy" src dst "--store" (str parent-alias "/dst/store")]
+                  "the store must not be dst or inside dst"]]]
+          (let [r (cli/run args)]
+            (is (= {:exit 1 :err (str "dsync: " expected)} r) (pr-str args))))
+        (is (= ["sub/" "sub/a.txt"] (listing src)) "src untouched")
+        (is (= [] (listing dst)) "dst untouched")
+        (is (nil? (fs/kind mem)) "no store created")
+        ;; a destination reached through a symlink to an unrelated directory is fine
+        (let [r (cli/run ["copy" src (str parent-alias "/dst/new/out") "--store" mem])]
+          (is (= 0 (:exit r)) (pr-str r))
+          (is (same-tree? src (reduce fs/join dst ["new" "out"]))))
+        (let [key (fs/join mem "dsync-owner-key.edn")]
+          (is #?(:clj (= "rw-------"
+                         (java.nio.file.attribute.PosixFilePermissions/toString
+                          (java.nio.file.Files/getPosixFilePermissions
+                           (.toPath (java.io.File. ^String key))
+                           (make-array java.nio.file.LinkOption 0))))
+                 :cljs (= 384 (bit-and 511 (.-mode (.statSync (js/require "fs") key)))))
+              "owner key is 0600")
+          (fs/write-file! key (text-bytes "garbage"))
+          (is (= {:exit 1 :err (str "dsync: bad owner key file " key)}
+                 (cli/run ["copy" src (str parent-alias "/dst/new/out") "--store" mem]))
+              "error message has a single dsync: prefix"))))))
+
+(defn dsync-cli-copy-refuses-unrecorded-dst
+  "A non-empty dst that this store has no record of is refused before
+   anything changes. --force makes it match src exactly."
+  [env]
+  (with-memory env :file
+    (fn [_kind src dst _open]
+      (let [base (clojure.string/replace src #"/src$" "")
+            mem (fs/join base "store")
+            other (fs/join base "other-store")
+            empty (fs/join base "empty-dst")
+            outside (fs/join base "outside")
+            refused? (fn [r target]
+                       (and (= 1 (:exit r))
+                            (clojure.string/includes? (str (:err r)) target)
+                            (clojure.string/includes? (str (:err r)) "--force")))]
+        (put! src "a.txt" (text-bytes "src"))
+        (put! src "x.txt" (text-bytes "original"))
+        (fs/mkdirs! dst)
+        (put! dst "a.txt" (text-bytes "preexisting"))
+        (put! dst "extra/b.txt" (text-bytes "extra"))
+        (fs/mkdirs! outside)
+        (put! outside "o.txt" (text-bytes "outside"))
+        (symlink! outside (fs/join dst "link"))
+        (symlink! (fs/join base "missing") (fs/join dst "dangling"))
+        (let [before (listing dst)
+              r (cli/run ["copy" src dst "--store" mem])]
+          (is (refused? r dst) (pr-str r))
+          (is (= before (listing dst)) "refused copy leaves dst listing untouched")
+          (is (= (byte-vec (text-bytes "preexisting")) (slurp-vec dst "a.txt")))
+          (is (nil? (fs/kind mem)) "refused copy does not create the store"))
+        (let [r (cli/run ["copy" src dst "--store" mem "--force"])]
+          (is (= 0 (:exit r)) (pr-str r))
+          (is (same-tree? src dst) (str "--force: " (pr-str r) " " (pr-str (listing dst))))
+          (is (= (byte-vec (text-bytes "outside")) (slurp-vec outside "o.txt"))
+              "link target untouched"))
+        ;; empty existing dst is fine
+        (fs/mkdirs! empty)
+        (is (= 0 (:exit (cli/run ["copy" src empty "--store" mem]))) "empty dst")
+        ;; keep a conflict, then switch stores
+        (put! dst "x.txt" (text-bytes "mine"))
+        (fs/delete-file! (fs/join src "x.txt"))
+        (let [r (cli/run ["copy" src dst "--store" mem])]
+          (is (clojure.string/includes? (str (:out r)) "conflicts 1") (pr-str r)))
+        (is (= 0 (:exit (cli/run ["copy" src (fs/join base "other-dst") "--store" other]))))
+        (dotimes [_ 2]
+          (let [r (cli/run ["copy" src dst "--store" other])]
+            (is (refused? r dst) (pr-str r))
+            (is (= (byte-vec (text-bytes "mine")) (slurp-vec dst "x.txt"))
+                "store switch keeps the conflict file")))
+        ;; the first store still knows the conflict
+        (let [r (cli/run ["copy" src dst "--store" mem])]
+          (is (clojure.string/includes? (str (:out r)) "conflicts 1") (pr-str r))
+          (is (= (byte-vec (text-bytes "mine")) (slurp-vec dst "x.txt"))))
+        ;; a record whose root is missing from the store counts as no record
+        (fs/write-file! (fs/join other "dsync-exports.edn")
+                        (text-bytes (pr-str {dst (apply str (repeat 64 "0"))})))
+        (let [r (cli/run ["copy" src dst "--store" other])]
+          (is (refused? r dst) (pr-str r))
+          (is (= (byte-vec (text-bytes "mine")) (slurp-vec dst "x.txt"))))
+        (let [r (cli/run ["copy" "--force" src dst (str "--store=" other)])]
+          (is (= 0 (:exit r)) (pr-str r))
+          (is (same-tree? src dst) (pr-str r)))))))
+
+(defn dsync-cli-copy-recreated-path-keeps-conflict
+  "A kept conflict stays, and is still reported, when src recreates the
+   same path as a file or as a directory."
+  [env]
+  (with-memory env :file
+    (fn [_kind src dst _open]
+      (let [mem (str src "-store")
+            copy (fn [] (cli/run ["copy" src dst "--store" mem]))]
+        (put! src "file" (text-bytes "original"))
+        (put! src "dir/a" (text-bytes "original dir"))
+        (put! src "keep" (text-bytes "keep"))
+        (is (= 0 (:exit (copy))) "first copy")
+        (put! dst "file" (text-bytes "mine"))
+        (put! dst "dir/a" (text-bytes "my dir"))
+        (fs/delete-file! (fs/join src "file"))
+        (fs/delete-tree! (fs/join src "dir"))
+        (let [r (copy)]
+          (is (clojure.string/includes? (str (:out r)) "conflicts 2") (pr-str r)))
+        (put! src "file" (text-bytes "recreated"))
+        (put! src "dir/b" (text-bytes "recreated dir"))
+        (dotimes [i 2]
+          (let [r (copy)]
+            (is (= 0 (:exit r)) (pr-str r))
+            (is (= (byte-vec (text-bytes "mine")) (slurp-vec dst "file")) (str "file run " i))
+            (is (= ["a"] (fs/list-dir (fs/join dst "dir"))) (str "dir run " i))
+            (is (= (byte-vec (text-bytes "my dir")) (slurp-vec dst "dir/a")) (str "dir run " i))
+            (is (clojure.string/includes? (str (:out r)) "conflicts 2") (pr-str r))
+            (is (clojure.string/includes? (str (:err r)) "warning: kept") (pr-str r))))
+        (let [r (cli/run ["copy" src dst "--store" mem "--force"])]
+          (is (= 0 (:exit r)) (pr-str r))
+          (is (nil? (:err r)) (pr-str r))
+          (is (same-tree? src dst) "--force resolves conflicts"))))))
+
+(defn dsync-cli-copy-removes-dangling-symlinks
+  "Dangling symbolic links in dst are removed like other extra links."
+  [env]
+  (with-memory env :file
+    (fn [_kind src dst _open]
+      (let [mem (str src "-store")
+            missing (str src "-missing")
+            copy (fn [] (cli/run ["copy" src dst "--store" mem]))
+            link-exists?
+            (fn [p]
+              #?(:clj (java.nio.file.Files/isSymbolicLink (.toPath (java.io.File. ^String p)))
+                 :cljs (try (.isSymbolicLink (.lstatSync (js/require "fs") p))
+                            (catch :default _ false))))]
+        (put! src "a" (text-bytes "a"))
+        (put! src "dir/b" (text-bytes "b"))
+        (put! src "gone/c" (text-bytes "c"))
+        (is (= 0 (:exit (copy))) "first copy")
+        (symlink! missing (fs/join dst "extra"))
+        (fs/delete-file! (fs/join dst "a"))
+        (symlink! missing (fs/join dst "a"))
+        (let [r (copy)]
+          (is (= 0 (:exit r)) (pr-str r))
+          (is (not (link-exists? (fs/join dst "extra"))) (pr-str r))
+          (is (not (link-exists? (fs/join dst "a"))) (pr-str r))
+          (is (same-tree? src dst) (pr-str (listing dst))))
+        ;; removing a whole tree removes dangling links inside it
+        (symlink! missing (reduce fs/join dst ["gone" "dangling"]))
+        (fs/delete-tree! (fs/join dst "gone"))
+        (is (empty? (filter #{"gone/"} (listing dst))) "delete-tree! removes dangling links")))))
+
 (def checks
   (merge
    (into {}
@@ -315,7 +631,14 @@
               kind [:file :lmdb]]
           [(str "dsync-" (clojure.core/name kind) "-" nm) (fn [env] (f env kind))]))
    {"dsync-export-rejects-unsafe-names" dsync-export-rejects-unsafe-names
-    "dsync-zero-filled-file-round-trip" dsync-zero-filled-file-round-trip}
+    "dsync-zero-filled-file-round-trip" dsync-zero-filled-file-round-trip
+    "dsync-cli-copy" dsync-cli-copy
+     "dsync-cli-copy-repairs-dst-drift" dsync-cli-copy-repairs-dst-drift
+     "dsync-cli-copy-keeps-replaced-file" dsync-cli-copy-keeps-replaced-file
+     "dsync-cli-copy-refuses-overlapping-paths" dsync-cli-copy-refuses-overlapping-paths
+     "dsync-cli-copy-refuses-unrecorded-dst" dsync-cli-copy-refuses-unrecorded-dst
+     "dsync-cli-copy-recreated-path-keeps-conflict" dsync-cli-copy-recreated-path-keeps-conflict
+     "dsync-cli-copy-removes-dangling-symlinks" dsync-cli-copy-removes-dangling-symlinks}
    (into {}
          (for [kind [:file :lmdb]]
            [(str "dsync-" (clojure.core/name kind) "-published-tree-survives-root-write")

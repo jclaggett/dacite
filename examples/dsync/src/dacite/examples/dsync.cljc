@@ -140,6 +140,10 @@
                         {:name nm})))
       (validate-names! child))))
 
+(def ^:private ^:dynamic *conflicts*
+  "Paths (vectors of names) that the current export must leave untouched."
+  #{})
+
 (defn- export-dir! [report p parts new old]
   (when-not (= :dir (fs/kind p))
     (remove-at! report p parts)
@@ -147,10 +151,12 @@
   (let [new-es (entries new)
         old-es (if (and old (dir-value? old)) (entries old) {})]
     (doseq [[nm old-v] old-es]
-      (when-not (contains? new-es nm)
+      (when-not (or (contains? new-es nm)
+                    (contains? *conflicts* (conj parts nm)))
         (remove-at! report (fs/join p nm) (conj parts nm))))
     (doseq [[nm new-v] new-es]
-      (export-entry! report (fs/join p nm) (conj parts nm) new-v (get old-es nm)))))
+      (when-not (contains? *conflicts* (conj parts nm))
+        (export-entry! report (fs/join p nm) (conj parts nm) new-v (get old-es nm))))))
 
 (defn- export-entry!
   "Make `p` match `new`, given the old exported value `old` for it (or nil)."
@@ -211,3 +217,173 @@
     (when (nil? new)
       (throw (ex-info "dsync export: no root published" {})))
     (assoc (export! dir new old) :root new)))
+
+;; =============================================================================
+;; Mirror export: verify the destination first
+;; =============================================================================
+
+(defn- disk-matches?
+  "True if the filesystem entry at `p` is exactly the exported value `x`.
+   Reads the bytes and compares them with the stored ones; imports nothing
+   into the store. Does not follow symbolic links."
+  [p x]
+  (let [k (fs/kind p)]
+    (cond
+      (nil? x) (nil? k)
+      (= :saved-conflict x) false
+      (dir-value? x)
+      (and (= :dir k)
+           (let [es (entries x)
+                 names (fs/list-dir p)]
+             (and (= (clojure.core/count names) (clojure.core/count es))
+                  (every? (fn [nm]
+                            (and (contains? es nm)
+                                 (disk-matches? (fs/join p nm) (get es nm))))
+                          names))))
+      (file-value? x)
+      (and (= :file k)
+           (= (fs/file-size p) (v/native-count x))
+           (fs/bytes= (fs/read-bytes p) (v/as-bytes x nil)))
+      :else false)))
+
+(defn- find-conflicts!
+  "Collect into `out` the entries of destination directory `p` that must be
+   kept: an entry that `new` removes, or replaces with the other kind of
+   entry (file <-> directory), and whose content differs from what the last
+   export `old` wrote. `saved` holds the paths of conflicts kept by earlier runs."
+  [out p parts new old saved]
+  (let [new-es (entries new)
+        old-es (if (and old (dir-value? old)) (entries old) {})
+        saved-names (keep (fn [path]
+                            (when (and (= (clojure.core/count path) (inc (clojure.core/count parts)))
+                                       (= parts (pop path)))
+                              (peek path)))
+                          saved)]
+    (doseq [nm (set (concat (keys new-es) (keys old-es) saved-names))]
+      (let [c (fs/join p nm)
+            cp (conj parts nm)
+            k (fs/kind c)
+            has-new? (contains? new-es nm)
+            n (get new-es nm)
+            o (if (contains? saved cp) :saved-conflict (get old-es nm))]
+        (when k
+          (cond
+            ;; A conflict kept by an earlier run stays a conflict, even if
+            ;; src now has an entry at the same path, unless dst already
+            ;; matches what src has.
+            (contains? saved cp)
+            (when-not (and has-new? (disk-matches? c n))
+              (swap! out assoc cp true))
+
+            (not has-new?)
+            (when (and o (not (disk-matches? c o)))
+              (swap! out assoc cp o))
+
+            (and (dir-value? n) (= :dir k))
+            (find-conflicts! out c cp n (when (and o (not= :saved-conflict o) (dir-value? o)) o) saved)
+
+            (and (file-value? n) (= :file k))
+            nil
+
+            ;; A symbolic link where src has an entry is replaced by src's entry.
+            (= :other k)
+            nil
+
+            ;; File <-> directory: keep dst's entry if it changed since the
+            ;; last export.
+            (and o (not (disk-matches? c o)))
+            (swap! out assoc cp o)))))))
+
+(defn- remove-extra-specials!
+  "Remove symbolic links and other non-regular entries in `p` that `new`
+   does not have. Import skips such entries, so the imported destination
+   does not name them."
+  [report p parts new conflicts]
+  (when (= :dir (fs/kind p))
+    (let [es (entries new)]
+      (doseq [nm (fs/list-dir p)]
+        (let [cp (conj parts nm)]
+          (when-not (contains? conflicts cp)
+            (let [c (fs/join p nm)
+                  k (fs/kind c)
+                  n (get es nm)]
+              (cond
+                (and (= :other k) (nil? n)) (remove-at! report c cp)
+                (and (= :dir k) n (dir-value? n))
+                (remove-extra-specials! report c cp n conflicts)))))))))
+
+(defn- contains-special?
+  "True if directory `p` holds a symbolic link or other non-regular entry."
+  [p]
+  (and (= :dir (fs/kind p))
+       (boolean
+        (some (fn [nm]
+                (let [c (fs/join p nm)]
+                  (case (fs/kind c)
+                    :other true
+                    :dir (contains-special? c)
+                    false)))
+              (fs/list-dir p)))))
+
+(defn- mirror-actual!
+  "Diff the published root against a fresh import of `dir`, keeping the
+   conflicts against `old` and `saved` unless `force?`."
+  [st dir old saved force?]
+  (let [new (published-root st)]
+    (when (nil? new)
+      (throw (ex-info "dsync export: no root published" {})))
+    (validate-names! new)
+    (validate-names! old)
+    (doseq [path saved]
+      (doseq [nm path]
+        (when (bad-name? nm)
+          (throw (ex-info (str "dsync export: invalid entry name " (pr-str nm))
+                          {:name nm})))))
+    (let [existing-dir? (= :dir (fs/kind dir))
+          out (atom {})
+          _ (when (and existing-dir? (not force?))
+              (find-conflicts! out dir [] new old saved))
+          paths (set (keys @out))
+          actual (when existing-dir? (import-dir st dir))
+          special? (and existing-dir? (contains-special? dir))
+          ;; Validate before any write, including cleanup below.
+          _ (validate-names! actual)
+          report (binding [*conflicts* paths]
+                   (export! dir new actual))
+          removed (atom {:deleted []})]
+      (when special?
+        (remove-extra-specials! removed dir [] new paths))
+      (assoc report
+             :deleted (vec (sort (concat (:deleted report) (:deleted @removed))))
+             :root new
+             :conflicts (vec (sort (map rel paths)))
+             :conflict-paths paths))))
+
+(defn export-mirror!
+  "Export the root published in `st` into `dir`, as a one-way mirror.
+   `old` is the value the last run exported there, or nil for a first copy.
+   `saved` is a set of path vectors: conflicts kept by earlier runs.
+
+   With no `old`, the same as `export-published!`. If `dir` still matches
+   `old`, export against `old`. Otherwise diff against a fresh import of
+   `dir`: restore edited and missing entries from the published root and
+   remove entries the published root does not have. An entry that would be
+   deleted, or replaced by the other kind of entry, is kept when its content
+   differs from what dsync last wrote, and is reported as a conflict.
+
+   Returns the `export-published!` report plus `:conflicts` (relative paths)
+   and `:conflict-paths` (a set of path vectors)."
+  ([st dir old] (export-mirror! st dir old {}))
+  ([st dir old saved]
+   (if (or (nil? old)
+           (and (empty? saved) (disk-matches? dir old)))
+     (assoc (export-published! st dir old) :conflicts [] :conflict-paths #{})
+     (mirror-actual! st dir old saved false))))
+
+(defn export-force!
+  "Export the root published in `st` into `dir`, making `dir` match it
+   exactly: overwrite entries that differ and remove everything the root
+   does not have, keeping no conflicts. Returns the same report as
+   `export-mirror!`."
+  [st dir]
+  (mirror-actual! st dir nil #{} true))

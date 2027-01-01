@@ -45,8 +45,89 @@ are left alone.
 - `(published-record st)`, `(published-root st)`, `(next-seq st)`.
 - `(export! dir new old)` returns `{:written [...] :deleted [...] :skipped [...]}`.
 - `(export-published! st dir old)` exports the published root, and adds `:root`.
+- `(export-force! st dir)` exports the published root and makes `dir` match it exactly.
+- `(export-mirror! st dir old)` or `(export-mirror! st dir old saved)` exports
+  the published root after checking `dir` against `old`, as `dsync copy`
+  does (see below). Adds `:conflicts` and `:conflict-paths`.
 
 `st` is a file or LMDB rooted store from `dacite.store`.
+
+## Usage: `dsync copy`
+
+Copies a directory to another directory on the same filesystem, through a
+local file store.
+
+    npm run dsync -- copy <src> <dst> [--store <path>] [--force]          # nbb, from the repo root
+    cd impl/clojure && clojure -M:dsync copy <src> <dst> [--store <path>] [--force]  # JVM
+
+One run opens (or creates) the file store, imports `<src>`, publishes it
+as the signed root, exports the published root to `<dst>`, and prints one
+line of counts:
+
+    written 3, skipped 0, deleted 0
+
+A rerun rewrites only the files that changed since the last copy to the
+same `<dst>`, and deletes files that were removed from `<src>`:
+
+    written 1, skipped 2, deleted 0
+
+**Store.** `--store <path>`, or `~/.dacite/dsync-store` by default.
+
+**Owner key.** The signed root needs a key pair. On first use the CLI
+makes one and saves it as `<store>/dsync-owner-key.edn` (seed and public
+key, hex), readable by the owner only (mode 0600 on POSIX). Later runs
+reuse it.
+
+**Last export.** To diff a rerun, the CLI records the root it exported to
+each destination in `<store>/dsync-exports.edn`, keyed by the absolute
+`<dst>` path. The CLI looks for a record under the absolute or canonical
+path. A record whose tree is not in the store counts as no record.
+
+**Destination with no record.** A destination that does not exist or is an
+empty directory gets a full copy. If the destination is not empty and this
+store has no record of copying to it, the CLI exits 1 without changing it.
+This includes a first copy into an existing directory, switching to another
+store, and copying to a renamed destination. A destination that is itself a
+symbolic link and has no record is also refused. Use `--force` to proceed:
+
+    npm run dsync -- copy <src> <dst> --store <path> --force
+
+`--force` makes `<dst>` match `<src>` exactly, overwriting files that differ
+and removing everything `<src>` does not have, including any kept conflicts.
+The overlap checks still apply. Later runs use the new record.
+
+**Changes made by hand in dst.** Before a rerun, the CLI compares every
+file in `<dst>` with what the last run exported. If nothing changed, it
+exports normally. If `<dst>` changed, it imports the current `<dst>` and
+diffs against that:
+
+- A file or directory that is in `<src>` but was edited or deleted in
+  `<dst>` is restored from `<src>`.
+- Files, directories and symbolic links that were added by hand to
+  `<dst>` and are not in `<src>` are removed.
+- If `<src>` removes an entry, or changes it from a file to a directory or
+  the reverse, and the entry in `<dst>` differs from what dsync last wrote,
+  the whole entry in `<dst>` is kept. The CLI adds `conflicts N` to its
+  output and prints a warning naming each kept path to stderr. It still
+  exits 0. Later runs keep the entry and warn again until you move or
+  remove it, change it to match `<src>`, or run with `--force`. This also
+  applies when `<src>` recreates a file or directory at the same path:
+  the kept entry is not overwritten.
+
+**Paths.** `<dst>` must not be `<src>` or inside it, and `<src>` must not be
+inside `<dst>`. The store must not be `<src>` or `<dst>`, or inside either
+of them. These checks follow symbolic links, including for paths that do
+not exist yet. Bad arguments print the usage and exit 1; `--help` prints
+it and exits 0.
+
+Symbolic links inside `<src>` are not copied. The counts include
+directories as well as files. `npm run dsync` resolves relative paths
+against the repo root; run nbb directly or use the JVM command to resolve
+them against the current directory.
+
+The CLI is `dacite.examples.dsync.cli`. `run` takes the argument vector
+and returns `{:exit :out :err}` without exiting, which is what the tests
+call.
 
 ## Tests
 
